@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -747,6 +748,7 @@ def remux_hdr10plus(
     external_subs,
     keep_chapters,
     duration_secs,
+    dv_at_cuts=False,
 ):
     """Stream HEVC through dovi_tool and mux straight into the final MP4.
 
@@ -889,6 +891,17 @@ def remux_hdr10plus(
     work_dir = tempfile.mkdtemp(
         prefix=".hdr10plus-", dir=str(destination.parent)
     )
+    dv_cuts = None
+    if dv_at_cuts:
+        print("  Rebuilding Dolby Vision metadata at shot changes...")
+        try:
+            dv_cuts = module.prepare_dv_at_cuts(
+                str(file_path), info, work_dir
+            )
+        except SystemExit:
+            print("  Error: could not rebuild the Dolby Vision metadata.")
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return False
     log_paths = {
         name: os.path.join(work_dir, f"{name}.log")
         for name in ("extract", "dovi", "wrap", "mux")
@@ -916,12 +929,13 @@ def remux_hdr10plus(
         p_extract.stdout.close()
         p_wrap = subprocess.Popen(
             wrap_cmd,
-            stdin=p_dovi.stdout,
+            stdin=subprocess.PIPE if dv_cuts is not None else p_dovi.stdout,
             stdout=subprocess.PIPE,
             stderr=log_files["wrap"],
         )
         procs.append(p_wrap)
-        p_dovi.stdout.close()
+        if dv_cuts is None:
+            p_dovi.stdout.close()
         p_mux = subprocess.Popen(
             mux_cmd,
             stdin=p_wrap.stdout,
@@ -932,11 +946,41 @@ def remux_hdr10plus(
         procs.append(p_mux)
         p_wrap.stdout.close()
 
+        injection = {"error": None}
+        injection_thread = None
+        if dv_cuts is not None:
+            cut_rpu, order = dv_cuts
+
+            def run_injection():
+                try:
+                    module.inject_rpu_stream(
+                        p_dovi.stdout.read, p_wrap.stdin.write, cut_rpu, order
+                    )
+                except (RuntimeError, OSError) as exc:
+                    injection["error"] = exc
+                finally:
+                    p_dovi.stdout.close()
+                    try:
+                        p_wrap.stdin.close()
+                    except OSError:
+                        pass
+
+            injection_thread = threading.Thread(
+                target=run_injection, daemon=True
+            )
+            injection_thread.start()
+
         run_with_progress(p_mux, total_us)
+        if injection_thread is not None:
+            injection_thread.join()
         mux_rc = p_mux.wait()
         dovi_rc = p_dovi.wait()
         wrap_rc = p_wrap.wait()
         extract_rc = p_extract.wait()
+
+        if injection["error"] is not None:
+            print(f"  Error: metadata injection failed: {injection['error']}")
+            mux_rc = 1
 
         if mux_rc != 0 or dovi_rc != 0 or wrap_rc != 0 or extract_rc != 0:
             for proc in procs:
@@ -1014,6 +1058,7 @@ def process_single_file(
     audio_track=None,
     keep_chapters=False,
     remove_hdr10plus=False,
+    dv_at_cuts=False,
 ):
     file_path = Path(input_file).resolve()
     base = Path(base_path).resolve()
@@ -1112,9 +1157,9 @@ def process_single_file(
     use_hdr10plus = False
     hdr_info = None
     hdr_dovi_box = None
-    if remove_hdr10plus:
+    if remove_hdr10plus or dv_at_cuts:
         if not is_hevc:
-            print("  Note: --remove-hdr10plus needs HEVC video; remuxing without it.")
+            print("  Note: HDR10+ removal and --dv-at-cuts need HEVC video; remuxing without them.")
         elif dry_run:
             if has_dovi:
                 use_hdr10plus = True
@@ -1176,9 +1221,11 @@ def process_single_file(
         else:
             print(f"  [DRY RUN] Video stream: {v_idx_str}")
 
-        if remove_hdr10plus:
+        if remove_hdr10plus or dv_at_cuts:
             if use_hdr10plus:
                 print("  [DRY RUN] HDR10+: strip HDR10+ metadata, keep Dolby Vision (streamed through dovi_tool)")
+                if dv_at_cuts:
+                    print("  [DRY RUN] Dolby Vision: rebuild metadata so it only changes at shot cuts")
             elif not is_hevc:
                 print("  [DRY RUN] HDR10+: skipped (source video is not HEVC)")
             else:
@@ -1297,6 +1344,7 @@ def process_single_file(
                 external_subs,
                 keep_chapters,
                 duration_secs,
+                dv_at_cuts=dv_at_cuts,
             )
         except (FileNotFoundError, OSError) as exc:
             print(f"  Error during HDR10+ remux: {exc}")
@@ -1509,6 +1557,17 @@ if __name__ == "__main__":
             "or non-Dolby-Vision files)"
         ),
     )
+    parser.add_argument(
+        "--dv-at-cuts",
+        action="store_true",
+        help=(
+            "Rebuild Dolby Vision metadata so it only changes at real shot "
+            "cuts (one averaged block per shot).  Fixes brightness pumping on "
+            "TVs that apply mid-shot metadata refreshes as brightness steps "
+            "(e.g. LG C9).  Needs an extra decode pass; implies Dolby Vision "
+            "processing for HEVC sources"
+        ),
+    )
 
     if len(sys.argv) == 1:
         parser.print_help()
@@ -1584,6 +1643,7 @@ if __name__ == "__main__":
             audio_track=args.audio_track,
             keep_chapters=args.keep_chapters,
             remove_hdr10plus=args.remove_hdr10plus,
+            dv_at_cuts=args.dv_at_cuts,
         ):
             successful += 1
 

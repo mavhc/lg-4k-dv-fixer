@@ -11,6 +11,7 @@ Requirements: ffmpeg, ffprobe, dovi_tool (all on PATH).
 """
 
 import argparse
+import csv
 import json
 import os
 import shutil
@@ -1215,8 +1216,500 @@ def audio_offset_for_mux(info):
   return min(0.0, offset)
 
 
+# ---------------------------------------------------------------------------
+# Dolby Vision metadata at scene cuts
+# ---------------------------------------------------------------------------
+# Some Dolby Vision releases refresh the metadata every couple of seconds,
+# even inside a single shot.  TVs such as the LG C9 apply every refresh as a
+# visible brightness step, so long bright takes appear to pump or flicker.
+# Rebuilding the RPU with one averaged block per real shot keeps the release's
+# per-shot grade while making the metadata change only on actual cuts.
+DV_CUT_SCORE = 9.0      # scdet score: real cuts score 9+, pans stay below 1
+DV_MIN_SHOT_FRAMES = 2  # fold away cuts that would leave a 1-frame shot
+
+
+def iter_annexb_units(read, chunk_size=1 << 20):
+  """Yield Annex B NAL units (without their start codes) from a stream."""
+  buffer = b""
+  eof = False
+
+  def refill():
+    nonlocal buffer, eof
+    chunk = read(chunk_size)
+    if chunk:
+      buffer += chunk
+    else:
+      eof = True
+
+  while True:
+    start = buffer.find(b"\x00\x00\x01")
+    if start < 0:
+      if eof:
+        return
+      buffer = buffer[-2:]
+      refill()
+      continue
+
+    following = buffer.find(b"\x00\x00\x01", start + 3)
+    if following < 0:
+      if eof:
+        end = len(buffer)
+      else:
+        buffer = buffer[start:]
+        refill()
+        continue
+    else:
+      end = following
+
+    # A four-byte start code has an extra zero that belongs to the delimiter,
+    # not to the NAL unit that precedes it.
+    payload_end = end
+    if end > start + 3 and buffer[end - 1] == 0:
+      payload_end -= 1
+    if payload_end > start + 3:
+      yield buffer[start + 3:payload_end]
+    buffer = buffer[end:]
+
+
+def nal_unit_type(unit):
+  return (unit[0] >> 1) & 0x3F
+
+
+def count_rpu_frames(rpu_path):
+  with open(rpu_path, "rb") as handle:
+    return sum(1 for _ in iter_annexb_units(handle.read))
+
+
+def presentation_order(timestamps):
+  """Map each decoded picture to its presentation (display) index.
+
+  ``dovi_tool`` writes RPU files in presentation order but injects them in
+  decode order, so the two need to be matched up.
+  """
+  if not timestamps or any(value is None for value in timestamps):
+    return None
+  order = [0] * len(timestamps)
+  for presentation, (_, decoded) in enumerate(
+      sorted((value, index) for index, value in enumerate(timestamps))
+  ):
+    order[decoded] = presentation
+  return order
+
+
+def inject_rpu_stream(read, write, rpu_path, presentation_numbers):
+  """Interleave generated RPUs into a piped HEVC bitstream.
+
+  ``dovi_tool inject-rpu`` needs seekable files, which would mean writing an
+  intermediate copy of the whole video.  This performs the same insertion
+  (after the last NAL unit of each picture, replacing any existing RPUs) while
+  the video is streamed through pipes.
+  """
+  with open(rpu_path, "rb") as handle:
+    rpus = list(iter_annexb_units(handle.read))
+  if not rpus:
+    raise RuntimeError("generated RPU file is empty")
+
+  frame = bytearray()
+  has_slice = False
+  decoded = 0
+
+  def flush():
+    nonlocal frame, has_slice, decoded
+    if not frame:
+      return
+    write(frame)
+    if decoded >= len(presentation_numbers):
+      raise RuntimeError(
+          "video has more frames than the source packet list"
+      )
+    presentation = presentation_numbers[decoded]
+    if presentation >= len(rpus):
+      raise RuntimeError(
+          f"no RPU for presentation frame {presentation} "
+          f"({len(rpus)} generated)"
+      )
+    write(b"\x00\x00\x00\x01\x7c\x01")
+    write(rpus[presentation])
+    decoded += 1
+    frame = bytearray()
+    has_slice = False
+
+  for unit in iter_annexb_units(read):
+    unit_type = nal_unit_type(unit)
+    if unit_type == 62:
+      # Existing Dolby Vision RPU: replaced by the generated one.
+      continue
+    if unit_type == 35:
+      # Access unit delimiter: starts a new picture.
+      if has_slice:
+        flush()
+    elif unit_type < 32 and len(unit) > 2 and unit[2] & 0x80:
+      # First slice of a picture.
+      if has_slice:
+        flush()
+    frame += b"\x00\x00\x00\x01"
+    frame += unit
+    if unit_type < 32:
+      has_slice = True
+
+  flush()
+
+  if decoded != len(presentation_numbers):
+    raise RuntimeError(
+        f"injected {decoded} RPUs for {len(presentation_numbers)} video frames"
+    )
+  if decoded != len(rpus):
+    raise RuntimeError(
+        f"generated {len(rpus)} RPUs for {decoded} video frames"
+    )
+
+
+def _run_with_progress(cmd, log_file, cwd=None, interval=30.0):
+  """Run a command, reporting processed media time to keep long waits visible."""
+  process = subprocess.Popen(
+      cmd,
+      stdout=subprocess.PIPE,
+      stderr=log_file,
+      cwd=cwd,
+      text=True,
+  )
+  reported = 0.0
+  try:
+    for line in process.stdout:
+      line = line.strip()
+      if not line.startswith("out_time_us="):
+        continue
+      value = line.split("=", 1)[1]
+      if not value.isdigit():
+        continue
+      seconds = int(value) / 1_000_000
+      if seconds - reported >= interval:
+        reported = seconds
+        print(f"  ... {seconds / 60:.1f} min of video processed", flush=True)
+  finally:
+    process.stdout.close()
+  return process.wait()
+
+
+def detect_shot_starts(source, info, work_dir):
+  """Frame indices (presentation order) where a new shot begins."""
+  scores_path = os.path.join(work_dir, "scene_scores.txt")
+  log_path = os.path.join(work_dir, "ffmpeg_scdet.log")
+  cmd = [
+      "ffmpeg",
+      "-nostdin",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-nostats",
+      "-i",
+      source,
+      "-map",
+      f"0:{info['video_index']}",
+      "-an",
+      "-sn",
+      "-dn",
+      "-vf",
+      # Write the per-frame scores to a file: they are far too chatty for
+      # the log, and the log would otherwise grow to hundreds of megabytes.
+      "scdet=s=1:t=0,metadata=mode=print:file=scene_scores.txt",
+      "-fps_mode",
+      "passthrough",
+      "-progress",
+      "pipe:1",
+      "-f",
+      "null",
+      "-",
+  ]
+  with open(log_path, "w") as log_file:
+    returncode = _run_with_progress(cmd, log_file, cwd=work_dir)
+  if returncode != 0:
+    die(f"Scene detection failed:\n{_read_log(log_path)}")
+  if not os.path.exists(scores_path):
+    die("Scene detection produced no frame scores.")
+
+  starts = [0]
+  frame = None
+  with open(scores_path, "r", errors="replace") as handle:
+    for line in handle:
+      line = line.strip()
+      if line.startswith("frame:"):
+        try:
+          frame = int(line.split()[0].split(":", 1)[1])
+        except (IndexError, ValueError):
+          frame = None
+      elif line.startswith("lavfi.scd.score=") and frame:
+        try:
+          score = float(line.split("=", 1)[1])
+        except ValueError:
+          continue
+        if score >= DV_CUT_SCORE:
+          starts.append(frame)
+
+  shots = [0]
+  for start in starts[1:]:
+    if start - shots[-1] >= DV_MIN_SHOT_FRAMES:
+      shots.append(start)
+  return shots
+
+
+def read_level1(path):
+  rows = {}
+  with open(path, newline="") as handle:
+    for row in csv.DictReader(handle):
+      rows[int(row["frame"])] = tuple(
+          int(float(row[key])) for key in ("min_pq", "max_pq", "avg_pq")
+      )
+  return rows
+
+
+LEVEL2_COLUMNS = (
+    "trim_slope",
+    "trim_offset",
+    "trim_power",
+    "trim_chroma_weight",
+    "trim_saturation_gain",
+    "ms_weight",
+)
+
+
+def read_level2(path):
+  rows = {}
+  with open(path, newline="") as handle:
+    for row in csv.DictReader(handle):
+      frame = int(row["frame"])
+      values = tuple(int(float(row[key])) for key in LEVEL2_COLUMNS)
+      rows.setdefault(frame, []).append(
+          (int(float(row["target_max_pq"])), values)
+      )
+  return rows
+
+
+def read_level6(path):
+  if not os.path.exists(path) or os.path.getsize(path) == 0:
+    return None
+  with open(path, newline="") as handle:
+    row = next(csv.DictReader(handle), None)
+  if not row:
+    return None
+  return {
+      key: int(float(row[key]))
+      for key in (
+          "max_display_mastering_luminance",
+          "min_display_mastering_luminance",
+          "max_content_light_level",
+          "max_frame_average_light_level",
+      )
+  }
+
+
+LEVEL5_COLUMNS = (
+    "active_area_left_offset",
+    "active_area_right_offset",
+    "active_area_top_offset",
+    "active_area_bottom_offset",
+)
+
+
+def read_level5(path):
+  """Most common Level 5 active-area offsets (dovi_tool exports a CSV)."""
+  if not os.path.exists(path) or os.path.getsize(path) == 0:
+    return None
+  counts = {}
+  with open(path, newline="") as handle:
+    for row in csv.DictReader(handle):
+      try:
+        values = tuple(int(float(row[key])) for key in LEVEL5_COLUMNS)
+      except (KeyError, TypeError, ValueError):
+        continue
+      counts[values] = counts.get(values, 0) + 1
+  if not counts:
+    return None
+  values = max(counts.items(), key=lambda item: item[1])[0]
+  return dict(zip(LEVEL5_COLUMNS, values))
+
+
+def extract_dv_levels(rpu_path, work_dir):
+  """Export L1/L2/L5/L6 from an RPU file into temporary CSV/JSON files."""
+  level1_path = os.path.join(work_dir, "dv_level1.csv")
+  level2_path = os.path.join(work_dir, "dv_level2.csv")
+  level5_path = os.path.join(work_dir, "dv_level5.csv")
+  level6_path = os.path.join(work_dir, "dv_level6.csv")
+  log_path = os.path.join(work_dir, "dovi_export.log")
+  cmd = [
+      "dovi_tool",
+      "export",
+      "-i",
+      rpu_path,
+      "-l",
+      f"level1={level1_path},level2={level2_path}",
+      "-l",
+      f"level5={level5_path},level6={level6_path}",
+  ]
+  with open(log_path, "w") as log_file:
+    result = subprocess.run(
+        cmd, stdout=subprocess.DEVNULL, stderr=log_file
+    )
+  if result.returncode != 0:
+    die(f"Could not export Dolby Vision metadata:\n{_read_log(log_path)}")
+  return (
+      read_level1(level1_path),
+      read_level2(level2_path),
+      read_level5(level5_path),
+      read_level6(level6_path),
+  )
+
+
+def _round_mean(values):
+  return int(sum(values) / len(values) + 0.5)
+
+
+def build_cut_config(frame_count, starts, level1, level2, level5, level6,
+                     path):
+  """Write the dovi_tool generator config: one averaged block per shot."""
+  shots = []
+  for index, start in enumerate(starts):
+    end = starts[index + 1] if index + 1 < len(starts) else frame_count
+    frames = [frame for frame in range(start, end) if frame in level1]
+    if not frames:
+      continue
+
+    level1_values = [
+        _round_mean([level1[frame][column] for frame in frames])
+        for column in range(3)
+    ]
+    blocks = [{
+        "Level1": dict(zip(("min_pq", "max_pq", "avg_pq"), level1_values))
+    }]
+
+    targets = level2.get(frames[0], [])
+    for target_index, (target, _) in enumerate(targets):
+      samples = [
+          level2[frame][target_index][1]
+          for frame in frames
+          if len(level2.get(frame, [])) > target_index
+          and level2[frame][target_index][0] == target
+      ]
+      if not samples:
+        continue
+      values = [
+          _round_mean([sample[column] for sample in samples])
+          for column in range(len(LEVEL2_COLUMNS))
+      ]
+      block = {"target_max_pq": target}
+      block.update(dict(zip(LEVEL2_COLUMNS, values)))
+      blocks.append({"Level2": block})
+
+    shots.append({
+        "start": start,
+        "duration": end - start,
+        "metadata_blocks": blocks,
+    })
+
+  config = {
+      "cm_version": "V29",
+      "length": frame_count,
+  }
+  if level5:
+    config["level5"] = level5
+  if level6:
+    config["level6"] = level6
+  config["shots"] = shots
+
+  with open(path, "w") as handle:
+    json.dump(config, handle)
+  return len(shots)
+
+
+def prepare_dv_at_cuts(source, info, work_dir):
+  """Rebuild the source RPU from per-shot averages and map it for injection."""
+  source_rpu = os.path.join(work_dir, "source.rpu")
+  extract_log = os.path.join(work_dir, "ffmpeg_extract_rpu.log")
+
+  print("  Extracting Dolby Vision metadata...")
+  extract_cmd = [
+      "ffmpeg",
+      "-nostdin",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      source,
+      "-map",
+      f"0:{info['video_index']}",
+      "-an",
+      "-sn",
+      "-dn",
+      "-c:v",
+      "copy",
+      "-bsf:v",
+      "hevc_mp4toannexb",
+      "-f",
+      "hevc",
+      "pipe:1",
+  ]
+  with open(extract_log, "w") as log_file:
+    p_extract = subprocess.Popen(
+        extract_cmd, stdout=subprocess.PIPE, stderr=log_file
+    )
+    p_dovi = subprocess.Popen(
+        ["dovi_tool", "extract-rpu", "-i", "-", "-o", source_rpu],
+        stdin=p_extract.stdout,
+        stdout=subprocess.DEVNULL,
+        stderr=log_file,
+    )
+    p_extract.stdout.close()
+    dovi_rc = p_dovi.wait()
+    extract_rc = p_extract.wait()
+  if dovi_rc != 0 or extract_rc != 0:
+    die(f"Could not extract Dolby Vision metadata:\n{_read_log(extract_log)}")
+
+  frame_count = count_rpu_frames(source_rpu)
+  if frame_count == 0:
+    die("Source contains no Dolby Vision metadata to rebuild.")
+
+  print("  Detecting shot changes (this decodes the video once)...")
+  starts = detect_shot_starts(source, info, work_dir)
+  print(f"  Found {len(starts) - 1} cuts in {frame_count} frames.")
+
+  level1, level2, level5, level6 = extract_dv_levels(source_rpu, work_dir)
+
+  config_path = os.path.join(work_dir, "dv_cuts.json")
+  shot_count = build_cut_config(
+      frame_count, starts, level1, level2, level5, level6, config_path
+  )
+
+  cut_rpu = os.path.join(work_dir, "dv_cuts.rpu")
+  generate_log = os.path.join(work_dir, "dovi_generate.log")
+  print(f"  Generating metadata for {shot_count} shots...")
+  with open(generate_log, "w") as log_file:
+    result = subprocess.run(
+        ["dovi_tool", "generate", "-j", config_path, "-o", cut_rpu],
+        stdout=subprocess.DEVNULL,
+        stderr=log_file,
+    )
+  if result.returncode != 0 or not os.path.exists(cut_rpu):
+    die(f"Could not generate Dolby Vision metadata:\n{_read_log(generate_log)}")
+
+  if count_rpu_frames(cut_rpu) != frame_count:
+    die("Generated Dolby Vision metadata does not cover every frame.")
+
+  order = presentation_order(info.get("packet_pts"))
+  if order is None:
+    die(
+        "Could not read the source's presentation timestamps, which are "
+        "needed to place the rebuilt metadata."
+    )
+  if len(order) != frame_count:
+    die(
+        f"Source has {len(order)} video packets but {frame_count} Dolby "
+        "Vision frames; cannot place the rebuilt metadata safely."
+    )
+  return cut_rpu, order
+
+
 def remux_streaming(source, info, audio_path, output_path, use_dovi_tool,
-                    work_dir):
+                    work_dir, dv_cuts=None):
   """Run ffmpeg -> dovi_tool -> ffmpeg as a three-process pipeline."""
   video_index = info["video_index"]
   rate = rate_arg(info["rate"])
@@ -1369,11 +1862,12 @@ def remux_streaming(source, info, audio_path, output_path, use_dovi_tool,
 
     p_wrap = subprocess.Popen(
         wrap_cmd,
-        stdin=producer.stdout,
+        stdin=subprocess.PIPE if dv_cuts is not None else producer.stdout,
         stdout=subprocess.PIPE,
         stderr=wrap_log_file,
     )
-    producer.stdout.close()
+    if dv_cuts is None:
+      producer.stdout.close()
     p_mux = subprocess.Popen(
         mux_cmd,
         stdin=p_wrap.stdout,
@@ -1382,11 +1876,31 @@ def remux_streaming(source, info, audio_path, output_path, use_dovi_tool,
     )
     p_wrap.stdout.close()
 
+    injection_failed = False
+    if dv_cuts is not None:
+      cut_rpu, order = dv_cuts
+      try:
+        inject_rpu_stream(
+            producer.stdout.read, p_wrap.stdin.write, cut_rpu, order
+        )
+      except (RuntimeError, OSError) as exc:
+        injection_failed = True
+        dovi_log_file.write(f"\nMetadata injection failed: {exc}\n")
+      finally:
+        producer.stdout.close()
+        try:
+          p_wrap.stdin.close()
+        except OSError:
+          pass
+
     mux_rc = p_mux.wait()
     if p_dovi is not None:
       dovi_rc = p_dovi.wait()
     else:
       dovi_rc = 0
+    if injection_failed:
+      mux_rc = 1
+      dovi_rc = 1
     wrap_rc = p_wrap.wait()
     extract_rc = p_extract.wait()
     if mux_rc == 0 and wrap_rc != 0:
@@ -1514,6 +2028,17 @@ def main():
       action="store_true",
       help="Keep temporary files for debugging.",
   )
+  parser.add_argument(
+      "--dv-at-cuts",
+      action="store_true",
+      help=(
+          "Rebuild the Dolby Vision metadata so it only changes at real shot "
+          "changes, using one averaged block per shot.  Fixes visible "
+          "brightness pumping on TVs (e.g. LG C9) that apply mid-shot "
+          "metadata refreshes as brightness steps.  Needs an extra decode "
+          "pass to detect the cuts."
+      ),
+  )
   args = parser.parse_args()
 
   input_path = os.path.abspath(args.input_file)
@@ -1559,6 +2084,9 @@ def main():
         "Dolby Vision was detected, but its configuration record could not "
         "be read or reconstructed."
     )
+
+  if args.dv_at_cuts and not use_dovi_tool:
+    die("--dv-at-cuts needs a Dolby Vision source.")
 
   print(f"Input:  {input_path}")
   print(f"Output: {output_path}")
@@ -1608,6 +2136,10 @@ def main():
         die(f"Audio extraction failed:\n{error}")
 
     print("Stripping HDR10+ and muxing MP4 (streaming, no large temp files)...")
+    dv_cuts = None
+    if args.dv_at_cuts:
+      print("Rebuilding Dolby Vision metadata at shot changes...")
+      dv_cuts = prepare_dv_at_cuts(input_path, info, work_dir)
     mux_rc, dovi_rc, extract_rc = remux_streaming(
         input_path,
         info,
@@ -1615,6 +2147,7 @@ def main():
         output_path,
         use_dovi_tool,
         work_dir,
+        dv_cuts=dv_cuts,
     )
 
     if mux_rc != 0 or dovi_rc != 0 or extract_rc != 0:
