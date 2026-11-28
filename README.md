@@ -61,6 +61,8 @@ Useful options:
 | `-d`, `--delete-source` | Delete each original input after a successful conversion (off by default). |
 | `-r`, `--remove-previous` | Remove the previous episode's MP4 from the destination folder. |
 | `--no-subs` | Do not include subtitles. |
+| `--subs-langs eng,en` | Embed only these subtitle languages (ISO 639-1 or 639-2). Keeps the track count low. |
+| `--all-subs` | Embed every subtitle language. A release with more than 8 tracks keeps only the audio language unless this is set. |
 | `--flat` | Do not create subdirectories for films. |
 | `-a`, `--select-audio` | Prompt for which audio track to keep. |
 | `--audio-track N` | Non-interactive audio track selection. |
@@ -171,6 +173,22 @@ The normaliser changes only index bytes; no temporary file is written. The
 playback starts without seeking to the end of the file. Interleaving was the
 decisive fix for webOS; the index rewrite and faststart keep the file in the
 same shape as ffmpeg's own output.
+
+### Subtitle track count
+
+Releases from the streaming services often ship a subtitle track per language
+— 48 tracks (four English variants plus French, German, Spanish, Japanese,
+Korean, Portuguese, Chinese and Hindi) is typical. That is fine in an MKV, but
+an MP4 with 50 tracks (video, audio, 48 subtitles) confuses the LG webOS
+player: it may report an unknown duration (`--:--`) and refuses to resume after
+a seek, even though the index itself is valid and ffmpeg seeks through it
+without complaint.
+
+`mp4ify.py` therefore keeps the track count down. A release with more than
+eight text subtitle tracks keeps only the tracks matching the audio language by
+default; `--subs-langs` chooses languages explicitly and `--all-subs` keeps
+everything. Bitmap subtitles (PGS/VobSub) are still skipped, since MP4 cannot
+carry them.
 
 ### Audio over ARC
 

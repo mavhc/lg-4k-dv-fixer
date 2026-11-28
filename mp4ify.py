@@ -51,6 +51,61 @@ BITMAP_SUBTITLE_CODECS = {
     "eia_608",
 }
 
+# webOS (and several other TV players) become unreliable - wrong duration,
+# seeks that never resume - when an MP4 carries dozens of subtitle tracks.
+# Keep the count small by default on releases that ship a track per language.
+SUBTITLE_TRACK_LIMIT = 8
+
+LANGUAGE_ALIASES = {
+    "en": "eng", "fr": "fre", "de": "ger", "es": "spa", "it": "ita",
+    "ja": "jpn", "ko": "kor", "pt": "por", "zh": "chi", "hi": "hin",
+    "nl": "dut", "sv": "swe", "no": "nor", "da": "dan", "fi": "fin",
+    "pl": "pol", "ru": "rus", "tr": "tur", "ar": "ara", "he": "heb",
+    "cs": "cze", "el": "gre", "hu": "hun", "ro": "rum", "th": "tha",
+    "uk": "ukr", "vi": "vie", "id": "ind", "ms": "may", "hr": "hrv",
+    "sk": "slo", "sl": "slv", "sr": "srp", "bg": "bul", "et": "est",
+    "lv": "lav", "lt": "lit", "is": "ice", "fa": "per", "ca": "cat",
+    "gl": "glg", "eu": "baq",
+}
+
+
+def normalise_language_code(code):
+    """Map a 2-letter ISO 639-1 code to the 639-2 code ffmpeg uses."""
+    code = (code or "").strip().lower()
+    return LANGUAGE_ALIASES.get(code, code)
+
+
+def choose_subtitle_tracks(indices, languages, requested, audio_languages):
+    """Pick the embedded text subtitle tracks to keep.
+
+    ``requested`` is an explicit language list (from ``--subs-langs``) or
+    ``None``.  Without one, a release with more tracks than a TV can
+    comfortably parse keeps only the tracks matching the audio language, so
+    the output stays seekable.  Returns ``(kept, reason)``.
+    """
+    if requested:
+        wanted = {normalise_language_code(code) for code in requested}
+        kept = [
+            idx for idx in indices
+            if languages.get(idx, "und") in wanted
+        ]
+        return kept, "language filter"
+
+    if len(indices) > SUBTITLE_TRACK_LIMIT and audio_languages:
+        wanted = {
+            normalise_language_code(code)
+            for code in audio_languages
+            if code
+        }
+        kept = [
+            idx for idx in indices
+            if languages.get(idx, "und") in wanted
+        ]
+        if kept:
+            return kept, "audio language"
+
+    return indices, None
+
 
 def load_hdr10plus_module():
     """Load the sibling remove-hdr10plus.py script as a module."""
@@ -180,7 +235,7 @@ def probe_media_file(file_path):
     """
     Probe format tags and stream information using ffprobe.
     Returns:
-        (metadata_tuple_or_None, text_sub_indices, skipped_bitmap_count, duration_secs_or_None, probe_succeeded, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx)
+        (metadata_tuple_or_None, text_sub_indices, skipped_bitmap_count, duration_secs_or_None, probe_succeeded, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs)
     """
     try:
         cmd = [
@@ -201,7 +256,7 @@ def probe_media_file(file_path):
         ValueError,
         json.JSONDecodeError,
     ):
-        return None, [], 0, None, False, {}, False, False, [], 0
+        return None, [], 0, None, False, {}, False, False, [], 0, {}
 
     metadata = None
     fmt = data.get("format", {})
@@ -232,6 +287,7 @@ def probe_media_file(file_path):
 
     streams = data.get("streams", [])
     text_sub_indices = []
+    text_sub_langs = {}
     skipped_bitmap_count = 0
     is_hevc = False
     has_dovi = False
@@ -249,6 +305,9 @@ def probe_media_file(file_path):
                 skipped_bitmap_count += 1
             else:
                 text_sub_indices.append(idx)
+                stags = s.get("tags", {})
+                lang = stags.get("language") or stags.get("LANGUAGE") or "und"
+                text_sub_langs[idx] = str(lang).lower()
         elif codec_type == "audio":
             s_idx = s.get("index")
             profile = s.get("profile") or ""
@@ -301,7 +360,7 @@ def probe_media_file(file_path):
         if all_video_streams[0].get("codec_name", "").lower() in {"hevc", "h265"}:
             is_hevc = True
 
-    return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx
+    return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs
 
 
 def format_audio_desc(a):
@@ -1059,6 +1118,8 @@ def process_single_file(
     keep_chapters=False,
     remove_hdr10plus=False,
     dv_at_cuts=False,
+    subs_langs=None,
+    all_subs=False,
 ):
     file_path = Path(input_file).resolve()
     base = Path(base_path).resolve()
@@ -1072,7 +1133,7 @@ def process_single_file(
     file_size = file_path.stat().st_size
 
     # 1. Parse Metadata & Probe Streams
-    probe_meta, text_sub_indices, skipped_bitmap_count, duration_secs, probe_ok, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx = probe_media_file(file_path)
+    probe_meta, text_sub_indices, skipped_bitmap_count, duration_secs, probe_ok, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs = probe_media_file(file_path)
     if not probe_ok and not is_hevc:
         if re.search(r"\b(hevc|x265|h265|h\.265)\b", file_path.name, re.IGNORECASE):
             is_hevc = True
@@ -1151,6 +1212,34 @@ def process_single_file(
     # Subtitle discovery
     external_subs = find_external_subtitles(file_path) if include_subs else []
     active_text_subs = text_sub_indices if include_subs else []
+    if include_subs and text_sub_indices and not all_subs:
+        audio_languages = []
+        if selected_audio is not None and selected_audio != "all":
+            audio_languages = [selected_audio.get("language")]
+        else:
+            audio_languages = [
+                a.get("language") for a in audio_streams if a.get("language")
+            ]
+        kept, reason = choose_subtitle_tracks(
+            text_sub_indices, text_sub_langs, subs_langs, audio_languages
+        )
+        if reason and len(kept) < len(text_sub_indices):
+            active_text_subs = kept
+            hint = (
+                " (use --all-subs to keep every language)"
+                if reason == "audio language"
+                else ""
+            )
+            print(
+                f"  Subtitles: keeping {len(kept)} of {len(text_sub_indices)} "
+                f"track(s) by {reason}{hint}."
+            )
+    if include_subs and len(active_text_subs) > SUBTITLE_TRACK_LIMIT:
+        print(
+            f"  Warning: {len(active_text_subs)} embedded subtitle tracks; "
+            "some TVs (LG webOS) fail to seek in such files. "
+            "Use --subs-langs or --no-subs."
+        )
     total_subs = len(active_text_subs) + len(external_subs)
 
     # HDR10+ removal (opt-in): requires HEVC and Dolby Vision metadata.
@@ -1525,6 +1614,26 @@ if __name__ == "__main__":
         help="Do not include subtitles in the output MP4 files",
     )
     parser.add_argument(
+        "--subs-langs",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated subtitle languages to embed (ISO 639-1 or "
+            "639-2, e.g. 'eng,en'). Other languages are dropped, keeping the "
+            "track count low enough for TV players"
+        ),
+    )
+    parser.add_argument(
+        "--all-subs",
+        action="store_true",
+        help=(
+            "Keep every embedded text subtitle track. By default a release "
+            f"with more than {SUBTITLE_TRACK_LIMIT} tracks keeps only the "
+            "audio language, because LG webOS fails to seek in MP4s with "
+            "dozens of subtitle tracks"
+        ),
+    )
+    parser.add_argument(
         "--flat",
         action="store_true",
         help="Do not create subdirectories for films; remux directly into the base directory",
@@ -1578,6 +1687,9 @@ if __name__ == "__main__":
     if not args.base_path:
         parser.error("the following arguments are required: -b/--base-path")
 
+    if args.subs_langs and args.all_subs:
+        parser.error("--subs-langs and --all-subs are mutually exclusive")
+
     input_files = []
     if args.list:
         expanded_lists = []
@@ -1629,6 +1741,12 @@ if __name__ == "__main__":
     successful = 0
     total = len(unique_input_files)
 
+    subs_langs = None
+    if args.subs_langs:
+        subs_langs = [
+            code.strip() for code in args.subs_langs.split(",") if code.strip()
+        ]
+
     for file_path in unique_input_files:
         if process_single_file(
             file_path,
@@ -1644,6 +1762,8 @@ if __name__ == "__main__":
             keep_chapters=args.keep_chapters,
             remove_hdr10plus=args.remove_hdr10plus,
             dv_at_cuts=args.dv_at_cuts,
+            subs_langs=subs_langs,
+            all_subs=args.all_subs,
         ):
             successful += 1
 
