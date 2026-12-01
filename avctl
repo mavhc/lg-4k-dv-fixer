@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Command-line control for an LG webOS TV and an Onkyo receiver.
+
+Examples::
+
+    ./avctl discover
+    ./avctl pair
+    ./avctl tv apps
+    ./avctl macro jellyfin
+    ./avctl serve
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from avcontrol.config import load_config, public_config, save_config
+from avcontrol.discovery import discover_lg, discover_onkyo
+from avcontrol.manager import DeviceManager
+from avcontrol.server import serve
+
+
+def _print_json(value) -> None:
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def _summary(status: dict) -> None:
+    tv = status.get("tv", {})
+    receiver = status.get("receiver", {})
+    print(f"TV:       {tv.get('name', 'TV')}  {tv.get('ip', '')}")
+    tv_state = "online" if tv.get("online") else "offline"
+    if tv.get("power"):
+        tv_state += f", {tv['power']}"
+    if not tv.get("paired"):
+        tv_state += ", not paired"
+    if tv.get("volume") is not None:
+        tv_state += f", volume {tv['volume']}"
+    if tv.get("app"):
+        tv_state += f", app {tv['app']}"
+    print("          " + tv_state)
+    print(f"Receiver: {receiver.get('name', 'Receiver')}  {receiver.get('ip', '')}")
+    print(
+        "          "
+        + (
+            f"online, {'on' if receiver.get('power') else 'standby'}"
+            if receiver.get("online")
+            else "offline"
+        )
+        + (
+            f", input {receiver.get('input_name') or receiver.get('input')}"
+            if receiver.get("input")
+            else ""
+        )
+        + (
+            f", volume {receiver.get('volume_percent')}%"
+            if receiver.get("volume_percent") is not None
+            else ""
+        )
+    )
+    macro = status.get("macro") or {}
+    if macro.get("running"):
+        print(f"Macro:    {macro.get('label') or macro.get('name')} running")
+
+
+def cmd_discover(args, config) -> int:
+    print("Searching for LG TVs (SSDP) and Onkyo receivers (TCP 60128)…")
+    tvs = discover_lg()
+    receivers = discover_onkyo()
+
+    if args.json:
+        _print_json({"tv": tvs, "receiver": receivers})
+    else:
+        print("\nLG TVs:")
+        if not tvs:
+            print("  none found")
+        for tv in tvs:
+            print(f"  {tv['ip']:<15} {tv.get('mac') or '?':<17} {tv.get('server', '')}")
+        print("\nOnkyo-family receivers:")
+        if not receivers:
+            print("  none found")
+        for receiver in receivers:
+            model = receiver.get("model") or "unknown model"
+            eiscp = "yes" if receiver.get("eiscp") else "no"
+            power = (
+                "on"
+                if receiver.get("power") is True
+                else "standby"
+                if receiver.get("power") is False
+                else "unknown"
+            )
+            print(
+                f"  {receiver['ip']:<15} {receiver.get('mac') or '?':<17} "
+                f"{model:<12} eISCP: {eiscp:<3} power: {power}"
+            )
+
+    if args.write:
+        changed = []
+        if tvs:
+            config["tv"]["ip"] = tvs[0]["ip"]
+            if tvs[0].get("mac"):
+                config["tv"]["mac"] = tvs[0]["mac"]
+            changed.append(f"tv.ip={config['tv']['ip']}")
+        if receivers:
+            chosen = None
+            for receiver in receivers:
+                if receiver["ip"] == config["receiver"].get("ip"):
+                    chosen = receiver
+                    break
+            if chosen is None:
+                for receiver in receivers:
+                    if "646" in str(receiver.get("model", "")):
+                        chosen = receiver
+                        break
+            chosen = chosen or receivers[0]
+            config["receiver"]["ip"] = chosen["ip"]
+            if chosen.get("mac"):
+                config["receiver"]["mac"] = chosen["mac"]
+            if chosen.get("model"):
+                config["receiver"]["name"] = f"Onkyo {chosen['model']}"
+            changed.append(f"receiver.ip={config['receiver']['ip']}")
+            if chosen.get("eiscp") is False:
+                print(
+                    "\nNote: the receiver's eISCP port did not answer. Enable "
+                    "Setup > Network > Network Control (Network Standby) on the "
+                    "receiver so it can be controlled in standby."
+                )
+        if changed:
+            save_config(config)
+            print(f"\nUpdated {config.get('_path')}: " + ", ".join(changed))
+    return 0
+
+
+def cmd_pair(args, config) -> int:
+    manager = DeviceManager(config)
+    try:
+        print("A pairing prompt should appear on the TV. Accept it with the TV remote.")
+        key = manager.pair_tv(timeout=args.timeout)
+        print(f"Paired. Client key saved to {config.get('_path')}.")
+        print(f"Key: {key[:8]}…{key[-4:]}")
+        return 0
+    finally:
+        manager.close()
+
+
+def cmd_serve(args, config) -> int:
+    serve(
+        config,
+        demo=args.demo or bool(config.get("demo")),
+        host=args.host,
+        port=args.port,
+    )
+    return 0
+
+
+def cmd_status(args, config) -> int:
+    manager = DeviceManager(config, demo=args.demo)
+    try:
+        status = manager.status(force=True)
+        if args.json:
+            _print_json(status)
+        else:
+            _summary(status)
+        return 0
+    finally:
+        manager.close()
+
+
+def cmd_tv(args, config) -> int:
+    manager = DeviceManager(config, demo=args.demo)
+    try:
+        if args.tv_command == "on":
+            manager.tv_power(True)
+            print("TV is on (or waking up).")
+        elif args.tv_command == "off":
+            manager.tv_power(False)
+            print("TV turned off.")
+        elif args.tv_command == "status":
+            _print_json(manager.status(force=True)["tv"])
+        elif args.tv_command == "apps":
+            apps = manager.tv_apps()
+            for app in apps:
+                print(f"{app['id']:<45} {app.get('title', '')}")
+        elif args.tv_command == "inputs":
+            for item in manager.tv_inputs():
+                print(f"{item['id']:<12} {item.get('label', '')}")
+        elif args.tv_command == "launch":
+            manager.tv_launch(args.app)
+            print(f"Launched {args.app}.")
+        elif args.tv_command == "volume":
+            manager.tv_volume(volume=args.volume)
+            print(f"TV volume set to {args.volume}%.")
+        elif args.tv_command == "mute":
+            manager.tv_volume(mute=args.mute == "on")
+            print(f"TV mute {args.mute}.")
+        elif args.tv_command == "input":
+            manager.tv_input(args.input)
+            print(f"TV input switched to {args.input}.")
+        elif args.tv_command == "button":
+            manager.tv_button(args.name.upper())
+            print(f"Pressed {args.name.upper()}.")
+        elif args.tv_command == "toast":
+            manager.tv_toast(args.message)
+            print("Toast sent.")
+        else:
+            return 2
+        return 0
+    finally:
+        manager.close()
+
+
+def cmd_receiver(args, config) -> int:
+    manager = DeviceManager(config, demo=args.demo)
+    try:
+        if args.receiver_command == "on":
+            manager.receiver_power(True)
+            print("Receiver is on (or waking up).")
+        elif args.receiver_command == "off":
+            manager.receiver_power(False)
+            print("Receiver turned off.")
+        elif args.receiver_command == "status":
+            _print_json(manager.status(force=True)["receiver"])
+        elif args.receiver_command == "input":
+            manager.receiver_input(args.input)
+            print(f"Receiver input set to {args.input}.")
+        elif args.receiver_command == "volume":
+            manager.receiver_volume(percent=args.percent)
+            print(f"Receiver volume set to {args.percent}%.")
+        elif args.receiver_command == "raw":
+            manager.receiver_volume(raw=args.value)
+            print(f"Receiver volume set to raw {args.value}.")
+        elif args.receiver_command == "mute":
+            manager.receiver_mute(args.mute == "on")
+            print(f"Receiver mute {args.mute}.")
+        elif args.receiver_command == "mode":
+            manager.receiver.set_listening_mode(args.code)
+            print(f"Receiver listening mode set to {args.code}.")
+        else:
+            return 2
+        return 0
+    finally:
+        manager.close()
+
+
+def cmd_macro(args, config) -> int:
+    if args.list:
+        for name, macro in config.get("macros", {}).items():
+            print(f"{name:<12} {macro.get('label', ''):<18} {macro.get('description', '')}")
+        return 0
+    if not args.name:
+        print("error: a macro name is required (or use --list)", file=sys.stderr)
+        return 2
+
+    manager = DeviceManager(config, demo=args.demo)
+    try:
+        print(f"Running macro {args.name}…")
+        state = manager.run_macro(args.name)
+        for step in state.get("steps", []):
+            mark = "ok" if step.get("ok") else "FAILED"
+            print(f"  [{mark}] {step.get('step')}")
+            if step.get("error"):
+                print(f"         {step['error']}")
+        print("Macro complete." if state.get("ok") else "Macro finished with errors.")
+        return 0 if state.get("ok") else 1
+    finally:
+        manager.close()
+
+
+def cmd_config(args, config) -> int:
+    print(f"Config: {config.get('_path')}")
+    data = public_config(config)
+    if args.show_key:
+        data["tv"]["client_key"] = config.get("tv", {}).get("client_key", "")
+    _print_json(data)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="avctl",
+        description="Control an LG webOS TV and an Onkyo AV receiver over the LAN.",
+    )
+    parser.add_argument("--config", help="path to config.json")
+    parser.add_argument("--demo", action="store_true", help="use in-memory fake devices")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    discover = sub.add_parser("discover", help="find TVs and receivers on the LAN")
+    discover.add_argument("--write", action="store_true", help="write the best match into config.json")
+    discover.add_argument("--json", action="store_true", help="print raw JSON")
+    discover.set_defaults(func=cmd_discover)
+
+    pair = sub.add_parser("pair", help="pair with the LG TV (shows a prompt on screen)")
+    pair.add_argument("--timeout", type=float, default=90.0)
+    pair.set_defaults(func=cmd_pair)
+
+    serve_parser = sub.add_parser("serve", help="start the web interface")
+    serve_parser.add_argument("--host", default=None)
+    serve_parser.add_argument("--port", type=int, default=None)
+    serve_parser.set_defaults(func=cmd_serve)
+
+    status = sub.add_parser("status", help="show the current state of both devices")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(func=cmd_status)
+
+    tv = sub.add_parser("tv", help="control the TV")
+    tv_sub = tv.add_subparsers(dest="tv_command", required=True)
+    tv_sub.add_parser("on").set_defaults(func=cmd_tv)
+    tv_sub.add_parser("off").set_defaults(func=cmd_tv)
+    tv_sub.add_parser("status").set_defaults(func=cmd_tv)
+    tv_sub.add_parser("apps").set_defaults(func=cmd_tv)
+    tv_sub.add_parser("inputs").set_defaults(func=cmd_tv)
+
+    launch = tv_sub.add_parser("launch", help="launch an installed app by id")
+    launch.add_argument("app")
+    launch.set_defaults(func=cmd_tv)
+
+    volume = tv_sub.add_parser("volume")
+    volume.add_argument("volume", type=int, choices=range(0, 101), metavar="0-100")
+    volume.set_defaults(func=cmd_tv)
+
+    mute = tv_sub.add_parser("mute")
+    mute.add_argument("mute", choices=["on", "off"])
+    mute.set_defaults(func=cmd_tv)
+
+    tv_input = tv_sub.add_parser("input")
+    tv_input.add_argument("input", help="input id such as HDMI_1")
+    tv_input.set_defaults(func=cmd_tv)
+
+    button = tv_sub.add_parser("button")
+    button.add_argument("name", help="UP, DOWN, LEFT, RIGHT, ENTER, BACK, HOME, ...")
+    button.set_defaults(func=cmd_tv)
+
+    toast_parser = tv_sub.add_parser("toast")
+    toast_parser.add_argument("message")
+    toast_parser.set_defaults(func=cmd_tv)
+
+    receiver = sub.add_parser("receiver", help="control the Onkyo receiver")
+    receiver_sub = receiver.add_subparsers(dest="receiver_command", required=True)
+    receiver_sub.add_parser("on").set_defaults(func=cmd_receiver)
+    receiver_sub.add_parser("off").set_defaults(func=cmd_receiver)
+    receiver_sub.add_parser("status").set_defaults(func=cmd_receiver)
+
+    receiver_input = receiver_sub.add_parser("input")
+    receiver_input.add_argument("input", help="eISCP input code, e.g. 12 for TV/ARC, 10 for BD/DVD")
+    receiver_input.set_defaults(func=cmd_receiver)
+
+    receiver_volume = receiver_sub.add_parser("volume")
+    receiver_volume.add_argument("percent", type=float, metavar="0-100")
+    receiver_volume.set_defaults(func=cmd_receiver)
+
+    receiver_raw = receiver_sub.add_parser("raw")
+    receiver_raw.add_argument("value", type=int)
+    receiver_raw.set_defaults(func=cmd_receiver)
+
+    receiver_mute = receiver_sub.add_parser("mute")
+    receiver_mute.add_argument("mute", choices=["on", "off"])
+    receiver_mute.set_defaults(func=cmd_receiver)
+
+    receiver_mode = receiver_sub.add_parser("mode")
+    receiver_mode.add_argument("code")
+    receiver_mode.set_defaults(func=cmd_receiver)
+
+    macro = sub.add_parser("macro", help="run a macro from config.json")
+    macro.add_argument("name", nargs="?")
+    macro.add_argument("--list", action="store_true")
+    macro.set_defaults(func=cmd_macro)
+
+    config_parser = sub.add_parser("config", help="show the effective configuration")
+    config_parser.add_argument("--show-key", action="store_true")
+    config_parser.set_defaults(func=cmd_config)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return args.func(args, config)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

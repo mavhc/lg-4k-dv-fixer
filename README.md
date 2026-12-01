@@ -28,6 +28,9 @@ video files, and low memory/disk use.
 | `remove-hdr10plus.py` | Standalone streaming HDR10+ stripper for Dolby Vision HEVC sources. Pipes `ffmpeg -> dovi_tool -> ffmpeg`, restores the Dolby Vision configuration record (`dvvC`/`dvcC`), and repairs B-frame presentation timing. |
 | `check_mp4.py` | Integrity checker: container structure, HDR/DV metadata, decode errors, frozen frames, PTS discontinuities, and audio decode. |
 | `fix_subtitles.py` | Repairs `.srt` files: mojibake, smart quotes/typography, and UTF-8 BOM, with optional ASCII transliteration. |
+| `avctl` | CLI and web remote for the LG TV and Onkyo receiver. |
+| `avcontrol/` | Backend for `avctl`: webOS SSAP, Onkyo eISCP, discovery, macros, and the web UI. |
+| `config.example.json` | Template for the remote-control settings; copy it to `config.json`. |
 
 ## Requirements
 
@@ -36,6 +39,7 @@ video files, and low memory/disk use.
 - `tqdm` for `mp4ify.py` (`pip install tqdm`)
 - [`dovi_tool`](https://github.com/quietvoid/dovi_tool) on `PATH` for HDR10+
   removal and `--dv-at-cuts`
+- `websockets` for the remote control (`pip install websockets`)
 
 `mp4ify.py --remove-hdr10plus` loads `remove-hdr10plus.py` from the same
 directory, so keep the two files together.
@@ -95,6 +99,94 @@ conversion; use `-k` when you want to keep it.
 ./fix_subtitles.py -r /path/to/subtitles        # apply fixes
 ./fix_subtitles.py --ascii -r /path/to/subtitles
 ```
+
+## Remote control (LG TV + Onkyo NR646)
+
+`avctl` is a small web/CLI remote for the TV and receiver. It talks to LG's
+webOS SSAP WebSocket API and Onkyo's eISCP protocol directly; there is no cloud
+service or vendor app in the middle.
+
+### Setup
+
+```bash
+pip install websockets
+cp config.example.json config.json
+./avctl discover --write
+./avctl pair                 # accept the prompt on the TV
+./avctl serve
+```
+
+Then open `http://<this-machine>:8765/`.
+
+`discover --write` finds the TV over SSDP and scans the LAN for Onkyo-family
+receivers on TCP 60128. If you prefer to edit by hand, the important fields are:
+
+```json
+{
+  "tv":       {"ip": "192.168.1.100", "mac": "AA:BB:CC:DD:EE:FF", "client_key": ""},
+  "receiver": {"ip": "192.168.1.101", "mac": "AA:BB:CC:DD:EE:01"}
+}
+```
+
+The MAC addresses are used for Wake-on-LAN.
+
+### What it can do
+
+- Macros: **Jellyfin**, **Movie night**, **Watch TV**, **All off**. The Jellyfin
+  macro powers the receiver on, selects the TV/ARC input, sets a volume, wakes
+  the TV, and launches the Jellyfin app.
+- TV: power, volume/mute, app launcher, d-pad/back/home, HDMI input.
+- Receiver: power, volume/mute, input selector, listening-mode readout.
+- The same actions are available from the terminal:
+
+```bash
+./avctl status
+./avctl tv apps
+./avctl tv launch jellyfin
+./avctl tv volume 20
+./avctl receiver volume 35
+./avctl macro jellyfin
+```
+
+### Jellyfin app id
+
+The default app id is `jellyfin`. If your installation uses a different id,
+run `./avctl tv apps` to list the installed apps, then change the `Jellyfin`
+entry in `config.json` or in the Apps box in the web settings.
+
+### Standby, Wake-on-LAN, and ARC
+
+For the receiver to accept commands while it is in standby, enable
+**Setup → Network → Network Control** (sometimes called **Network Standby**) on
+the NR646. With that setting off, the receiver's network port may still serve
+its web setup page, but eISCP stays silent and Wake-on-LAN will not wake it.
+If `./avctl discover` shows `eISCP: no` for the NR646, this is the usual cause.
+
+For the TV, enable **Settings → General → Devices → TV On With Mobile** (older
+webOS: **Mobile TV On**) so Wake-on-LAN works. Pairing needs **LG Connect
+Apps** enabled. If the TV replies "too many pairing requests", wait about a
+minute and try once more.
+
+When the TV is the source (Jellyfin, Netflix, …), the receiver must be on its
+**TV** input, which is `SLI12` on the NR646. That is the default in the Jellyfin
+and Watch TV macros. **Movie night** uses `SLI10` (BD/DVD) for an external
+player.
+
+### Demo mode
+
+```bash
+./avctl --demo serve
+```
+
+runs the full web UI against in-memory fake devices, so you can try the layout
+without touching the TV or receiver.
+
+### Security
+
+The server binds to `0.0.0.0` and has no authentication by default, so keep it
+on your LAN. Set `server.token` in `config.json` to require a token; the web
+page asks for it and stores it in the browser. The TV `client_key` is stored in
+`config.json`, which is git-ignored.
 
 ## How the fixes work
 
@@ -189,6 +281,12 @@ eight text subtitle tracks keeps only the tracks matching the audio language by
 default; `--subs-langs` chooses languages explicitly and `--all-subs` keeps
 everything. Bitmap subtitles (PGS/VobSub) are still skipped, since MP4 cannot
 carry them.
+
+`mp4ify.py` also warns when a kept subtitle track ends well before the video
+(more than 20% and at least two minutes early). A track like that is usually
+truncated, and webOS can freeze or lose seeking when it reaches the end of the
+subtitles. `check_mp4.py` reports the same condition for existing files, so it
+can be used to screen a library before playback.
 
 ### Audio over ARC
 

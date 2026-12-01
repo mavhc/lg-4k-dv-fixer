@@ -1,0 +1,146 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8765,
+    "token": ""
+  },
+  "demo": false,
+  "tv": {
+    "name": "LG TV",
+    "ip": "192.168.1.100",
+    "mac": "AA:BB:CC:DD:EE:FF",
+    "port": 3000,
+    "protocol": "ws",
+    "client_key": "",
+    "wake_timeout": 35,
+    "apps": {
+      "Jellyfin": "jellyfin",
+      "Netflix": "netflix",
+      "YouTube": "youtube.leanback.v4",
+      "Plex": "cdp-30",
+      "Disney+": "com.disney.disneyplus-prod",
+      "Prime Video": "amazon"
+    }
+  },
+  "receiver": {
+    "name": "Onkyo TX-NR646",
+    "ip": "192.168.1.101",
+    "mac": "AA:BB:CC:DD:EE:01",
+    "port": 60128,
+    "wake_timeout": 30,
+    "max_volume": 80,
+    "default_input": "12",
+    "default_volume": 35,
+    "inputs": {
+      "10": "BD/DVD",
+      "01": "CBL/SAT",
+      "02": "GAME",
+      "11": "STRM BOX",
+      "05": "PC",
+      "03": "AUX",
+      "12": "TV (ARC)",
+      "23": "CD",
+      "2B": "NET",
+      "2E": "Bluetooth",
+      "24": "FM",
+      "25": "AM"
+    }
+  },
+  "macros": {
+    "jellyfin": {
+      "label": "Jellyfin",
+      "icon": "🍿",
+      "description": "Receiver on, TV on, then open Jellyfin",
+      "steps": [
+        {
+          "device": "receiver",
+          "action": "on"
+        },
+        {
+          "device": "receiver",
+          "action": "input",
+          "value": "12"
+        },
+        {
+          "device": "receiver",
+          "action": "volume",
+          "value": 35
+        },
+        {
+          "device": "tv",
+          "action": "on"
+        },
+        {
+          "device": "tv",
+          "action": "launch",
+          "value": "jellyfin"
+        }
+      ]
+    },
+    "movie": {
+      "label": "Movie night",
+      "icon": "🎬",
+      "description": "Receiver on BD/DVD input, TV on",
+      "steps": [
+        {
+          "device": "receiver",
+          "action": "on"
+        },
+        {
+          "device": "receiver",
+          "action": "input",
+          "value": "10"
+        },
+        {
+          "device": "receiver",
+          "action": "volume",
+          "value": 40
+        },
+        {
+          "device": "tv",
+          "action": "on"
+        }
+      ]
+    },
+    "tv": {
+      "label": "Watch TV",
+      "icon": "📺",
+      "description": "Receiver on ARC/TV input, TV on",
+      "steps": [
+        {
+          "device": "receiver",
+          "action": "on"
+        },
+        {
+          "device": "receiver",
+          "action": "input",
+          "value": "12"
+        },
+        {
+          "device": "receiver",
+          "action": "volume",
+          "value": 30
+        },
+        {
+          "device": "tv",
+          "action": "on"
+        }
+      ]
+    },
+    "all_off": {
+      "label": "All off",
+      "icon": "⏻",
+      "description": "Turn the TV and receiver off",
+      "steps": [
+        {
+          "device": "tv",
+          "action": "off"
+        },
+        {
+          "device": "receiver",
+          "action": "off"
+        }
+      ]
+    }
+  }
+}

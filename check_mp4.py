@@ -214,6 +214,32 @@ def run_ffmpeg_with_progress(cmd: list[str], total_duration: float,
     return error_lines, elapsed
 
 
+def parse_duration_seconds(val) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    val_str = str(val).strip()
+    if not val_str:
+        return None
+    try:
+        return float(val_str)
+    except ValueError:
+        pass
+    parts = val_str.split(":")
+    if len(parts) == 3:
+        try:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        except ValueError:
+            return None
+    elif len(parts) == 2:
+        try:
+            return int(parts[0]) * 60 + float(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
 def ffprobe_json(filepath: str) -> dict:
     r = run([
         "ffprobe", "-v", "quiet", "-print_format", "json",
@@ -221,7 +247,7 @@ def ffprobe_json(filepath: str) -> dict:
         "stream=index,codec_name,codec_type,codec_tag_string,width,height,"
         "pix_fmt,bit_rate,duration,nb_frames,r_frame_rate,avg_frame_rate,"
         "color_range,color_space,color_transfer,color_primaries,profile,level,"
-        "bits_per_raw_sample",
+        "bits_per_raw_sample,tags,disposition",
         filepath
     ])
     if r.returncode != 0:
@@ -279,6 +305,30 @@ def check_container(filepath: str, probe: dict) -> CheckResult:
         info(f"Audio: {s.get('codec_name')} "
              f"({s.get('profile', '?')}) "
              f"{s.get('bit_rate', '?')} bps")
+
+    subtitle_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+    for s in subtitle_streams:
+        stags = s.get("tags", {})
+        disp = s.get("disposition", {})
+        title = stags.get("title") or stags.get("TITLE") or ""
+        lang = stags.get("language") or stags.get("LANGUAGE") or "und"
+        is_forced = bool(disp.get("forced", 0)) or "forced" in title.lower()
+        sub_dur = parse_duration_seconds(stags.get("DURATION") or stags.get("duration"))
+        if sub_dur is None:
+            sub_dur = parse_duration_seconds(s.get("duration"))
+        if (
+            duration > 60
+            and sub_dur is not None
+            and not is_forced
+            and sub_dur < duration * 0.80
+            and (duration - sub_dur) > 120
+        ):
+            title_str = f', "{title}"' if title else ""
+            result.warnings.append(
+                f"Subtitle stream #{s.get('index')} ({lang}{title_str}) ends at "
+                f"{format_time(sub_dur)} (file duration: {format_time(duration)}) — "
+                "track appears truncated and may freeze playback on LG webOS"
+            )
 
     info(f"Duration: {duration:.1f}s ({format_time(duration)})  "
          f"Bitrate: {int(fmt.get('bit_rate', 0)) / 1e6:.1f} Mbps  "

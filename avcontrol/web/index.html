@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0f14">
+  <title>AV Control</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AV</div>
+      <div>
+        <h1>AV Control</h1>
+        <p id="subtitle">LG TV + Onkyo receiver</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="demo-badge" class="badge hidden">Demo mode</span>
+      <span id="connection-badge" class="badge badge-muted">Connecting…</span>
+      <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.1.4.34.74.66 1 .3.24.68.38 1.1.4H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.6Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section id="macros" class="macros" aria-label="Quick actions"></section>
+
+    <section class="grid">
+      <article class="card tv-card">
+        <div class="card-head">
+          <div class="device-title">
+            <span id="tv-dot" class="dot"></span>
+            <div>
+              <h2 id="tv-name">LG TV</h2>
+              <p id="tv-meta">—</p>
+            </div>
+          </div>
+          <button id="tv-power" class="power" title="TV power" aria-label="TV power">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.34 6.34a8 8 0 1 0 11.32 0"/></svg>
+          </button>
+        </div>
+
+        <div class="now-playing">
+          <span class="eyebrow">Now playing</span>
+          <strong id="tv-app">—</strong>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <h3>Apps</h3>
+            <button id="pair-btn" class="text-btn hidden">Pair TV</button>
+          </div>
+          <div id="app-grid" class="app-grid"></div>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <h3>Volume</h3>
+            <span id="tv-volume-label" class="value">—</span>
+          </div>
+          <div class="volume-row">
+            <button id="tv-mute" class="icon-btn" title="Mute TV" aria-label="Mute TV">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+            </button>
+            <input id="tv-volume" class="slider" type="range" min="0" max="100" value="0" aria-label="TV volume">
+          </div>
+        </div>
+
+        <div class="section remote-section">
+          <div class="section-head"><h3>Remote</h3><span class="hint">Arrow keys work too</span></div>
+          <div class="remote-layout">
+            <div class="dpad">
+              <button class="dpad-btn up" data-button="UP" aria-label="Up">▲</button>
+              <button class="dpad-btn left" data-button="LEFT" aria-label="Left">◀</button>
+              <button class="dpad-btn enter" data-button="ENTER" aria-label="OK">OK</button>
+              <button class="dpad-btn right" data-button="RIGHT" aria-label="Right">▶</button>
+              <button class="dpad-btn down" data-button="DOWN" aria-label="Down">▼</button>
+            </div>
+            <div class="remote-side">
+              <button class="pill-btn" data-button="BACK">Back</button>
+              <button class="pill-btn" data-button="HOME">Home</button>
+              <button class="pill-btn" data-button="MENU">Menu</button>
+              <button class="pill-btn" data-button="INFO">Info</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><h3>TV input</h3></div>
+          <select id="tv-input" class="select" aria-label="TV input"></select>
+        </div>
+      </article>
+
+      <article class="card receiver-card">
+        <div class="card-head">
+          <div class="device-title">
+            <span id="receiver-dot" class="dot"></span>
+            <div>
+              <h2 id="receiver-name">Receiver</h2>
+              <p id="receiver-meta">—</p>
+            </div>
+          </div>
+          <button id="receiver-power" class="power" title="Receiver power" aria-label="Receiver power">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9"/><path d="M6.34 6.34a8 8 0 1 0 11.32 0"/></svg>
+          </button>
+        </div>
+
+        <div class="big-volume">
+          <div class="big-volume-number"><span id="receiver-volume-value">—</span><small>%</small></div>
+          <button id="receiver-mute" class="icon-btn" title="Mute receiver" aria-label="Mute receiver">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+          </button>
+        </div>
+        <input id="receiver-volume" class="slider slider-lg" type="range" min="0" max="100" value="0" aria-label="Receiver volume">
+
+        <div class="section">
+          <div class="section-head"><h3>Input</h3></div>
+          <div id="receiver-inputs" class="input-grid"></div>
+        </div>
+
+        <div class="section status-lines">
+          <div><span>Input</span><strong id="receiver-input-name">—</strong></div>
+          <div><span>Raw level</span><strong id="receiver-raw">—</strong></div>
+          <div><span>Listening mode</span><strong id="receiver-mode">—</strong></div>
+          <div><span>Network</span><strong id="receiver-net">—</strong></div>
+        </div>
+      </article>
+    </section>
+
+    <section id="macro-panel" class="card macro-panel hidden" aria-live="polite">
+      <div class="card-head">
+        <div>
+          <span class="eyebrow">Macro</span>
+          <h2 id="macro-title">Running…</h2>
+        </div>
+        <span id="macro-spinner" class="spinner" aria-hidden="true"></span>
+      </div>
+      <ul id="macro-steps" class="macro-steps"></ul>
+    </section>
+  </main>
+
+  <footer>
+    <span id="footer-status">—</span>
+    <span class="footer-sep">·</span>
+    <span>Local network only</span>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Pairing dialog -->
+  <div id="pair-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pair-title">
+    <div class="modal-backdrop" data-close="pair"></div>
+    <div class="modal-panel">
+      <h2 id="pair-title">Pair with the TV</h2>
+      <p class="modal-copy">A prompt will appear on your TV. Use the TV remote to choose <strong>Allow</strong>.</p>
+      <div class="modal-note">
+        If no prompt appears, make sure <strong>Settings → General → Devices → LG Connect Apps</strong> is enabled, then try again.
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" data-close="pair">Cancel</button>
+        <button id="pair-confirm" class="btn btn-primary">Start pairing</button>
+      </div>
+      <p id="pair-status" class="modal-status"></p>
+    </div>
+  </div>
+
+  <!-- Settings dialog -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-backdrop" data-close="settings"></div>
+    <div class="modal-panel modal-wide">
+      <h2 id="settings-title">Settings</h2>
+      <p class="modal-copy">Saved to <code>config.json</code>. The server reloads the devices when you save.</p>
+      <form id="settings-form" class="settings-form">
+        <fieldset>
+          <legend>LG TV</legend>
+          <label>IP address<input name="tv_ip" type="text" inputmode="decimal" placeholder="192.168.1.100"></label>
+          <label>MAC address (for Wake-on-LAN)<input name="tv_mac" type="text" placeholder="AA:BB:CC:DD:EE:FF"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Onkyo receiver</legend>
+          <label>IP address<input name="receiver_ip" type="text" inputmode="decimal" placeholder="192.168.1.101"></label>
+          <label>MAC address (for Wake-on-LAN)<input name="receiver_mac" type="text" placeholder="AA:BB:CC:DD:EE:01"></label>
+          <label>Default input<select name="default_input" id="settings-default-input"></select></label>
+          <label>Default volume (%)<input name="default_volume" type="number" min="0" max="100" step="1"></label>
+          <label>Max volume (raw 0–80)<input name="max_volume" type="number" min="1" max="100" step="1"></label>
+        </fieldset>
+        <fieldset>
+          <legend>TV apps</legend>
+          <label class="full">One per line, <code>Label = app.id</code>
+            <textarea name="apps" rows="7" spellcheck="false"></textarea>
+          </label>
+        </fieldset>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="settings">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Token dialog -->
+  <div id="token-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="token-title">
+    <div class="modal-backdrop"></div>
+    <div class="modal-panel">
+      <h2 id="token-title">Access token</h2>
+      <p class="modal-copy">This server requires an access token. It is the value of <code>server.token</code> in <code>config.json</code>.</p>
+      <form id="token-form">
+        <label>Token<input name="token" type="password" autocomplete="current-password"></label>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Continue</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

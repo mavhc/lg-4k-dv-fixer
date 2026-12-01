@@ -69,6 +69,43 @@ LANGUAGE_ALIASES = {
 }
 
 
+def parse_duration_seconds(val):
+    """Parse a duration string (seconds or HH:MM:SS[.frac]) or number into seconds float."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    val_str = str(val).strip()
+    if not val_str:
+        return None
+    try:
+        return float(val_str)
+    except ValueError:
+        pass
+    parts = val_str.split(":")
+    if len(parts) == 3:
+        try:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        except ValueError:
+            return None
+    elif len(parts) == 2:
+        try:
+            return int(parts[0]) * 60 + float(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def format_seconds(seconds):
+    """Format seconds into HH:MM:SS or MM:SS."""
+    if seconds is None:
+        return "unknown"
+    s = max(0, int(seconds))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
 def normalise_language_code(code):
     """Map a 2-letter ISO 639-1 code to the 639-2 code ffmpeg uses."""
     code = (code or "").strip().lower()
@@ -235,7 +272,7 @@ def probe_media_file(file_path):
     """
     Probe format tags and stream information using ffprobe.
     Returns:
-        (metadata_tuple_or_None, text_sub_indices, skipped_bitmap_count, duration_secs_or_None, probe_succeeded, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs)
+        (metadata_tuple_or_None, text_sub_indices, skipped_bitmap_count, duration_secs_or_None, probe_succeeded, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs, text_sub_info)
     """
     try:
         cmd = [
@@ -256,7 +293,7 @@ def probe_media_file(file_path):
         ValueError,
         json.JSONDecodeError,
     ):
-        return None, [], 0, None, False, {}, False, False, [], 0, {}
+        return None, [], 0, None, False, {}, False, False, [], 0, {}, {}
 
     metadata = None
     fmt = data.get("format", {})
@@ -288,6 +325,7 @@ def probe_media_file(file_path):
     streams = data.get("streams", [])
     text_sub_indices = []
     text_sub_langs = {}
+    text_sub_info = {}
     skipped_bitmap_count = 0
     is_hevc = False
     has_dovi = False
@@ -307,7 +345,24 @@ def probe_media_file(file_path):
                 text_sub_indices.append(idx)
                 stags = s.get("tags", {})
                 lang = stags.get("language") or stags.get("LANGUAGE") or "und"
-                text_sub_langs[idx] = str(lang).lower()
+                lang_str = str(lang).lower()
+                text_sub_langs[idx] = lang_str
+                disp = s.get("disposition", {})
+                title = stags.get("title") or stags.get("TITLE") or ""
+                dur_str = stags.get("DURATION") or stags.get("duration")
+                sub_dur = parse_duration_seconds(dur_str)
+                if sub_dur is None:
+                    sub_dur = parse_duration_seconds(s.get("duration"))
+                is_forced = bool(disp.get("forced", 0)) or "forced" in title.lower()
+                text_sub_info[idx] = {
+                    "index": idx,
+                    "codec": codec_name,
+                    "language": lang_str,
+                    "title": title,
+                    "duration": sub_dur,
+                    "forced": is_forced,
+                    "hearing_impaired": bool(disp.get("hearing_impaired", 0)),
+                }
         elif codec_type == "audio":
             s_idx = s.get("index")
             profile = s.get("profile") or ""
@@ -360,7 +415,14 @@ def probe_media_file(file_path):
         if all_video_streams[0].get("codec_name", "").lower() in {"hevc", "h265"}:
             is_hevc = True
 
-    return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs
+    if duration is None and all_video_streams:
+        v_dur = parse_duration_seconds(all_video_streams[0].get("duration"))
+        if v_dur is None:
+            v_dur = parse_duration_seconds(all_video_streams[0].get("tags", {}).get("DURATION"))
+        if v_dur:
+            duration = v_dur
+
+    return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs, text_sub_info
 
 
 def format_audio_desc(a):
@@ -1133,7 +1195,7 @@ def process_single_file(
     file_size = file_path.stat().st_size
 
     # 1. Parse Metadata & Probe Streams
-    probe_meta, text_sub_indices, skipped_bitmap_count, duration_secs, probe_ok, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs = probe_media_file(file_path)
+    probe_meta, text_sub_indices, skipped_bitmap_count, duration_secs, probe_ok, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs, text_sub_info = probe_media_file(file_path)
     if not probe_ok and not is_hevc:
         if re.search(r"\b(hevc|x265|h265|h\.265)\b", file_path.name, re.IGNORECASE):
             is_hevc = True
@@ -1240,6 +1302,27 @@ def process_single_file(
             "some TVs (LG webOS) fail to seek in such files. "
             "Use --subs-langs or --no-subs."
         )
+    if include_subs and active_text_subs:
+        for s_idx in active_text_subs:
+            s_info = text_sub_info.get(s_idx, {})
+            sub_dur = s_info.get("duration")
+            is_forced = s_info.get("forced", False)
+            if (
+                duration_secs
+                and duration_secs > 60
+                and sub_dur is not None
+                and not is_forced
+                and sub_dur < duration_secs * 0.80
+                and (duration_secs - sub_dur) > 120
+            ):
+                lang = s_info.get("language") or "und"
+                title = s_info.get("title")
+                title_str = f', "{title}"' if title else ""
+                print(
+                    f"  Warning: Subtitle track #{s_idx} ({lang}{title_str}) ends at {format_seconds(sub_dur)} "
+                    f"(video duration: {format_seconds(duration_secs)}); "
+                    "track appears truncated and may freeze playback on some TVs (LG webOS)."
+                )
     total_subs = len(active_text_subs) + len(external_subs)
 
     # HDR10+ removal (opt-in): requires HEVC and Dolby Vision metadata.
