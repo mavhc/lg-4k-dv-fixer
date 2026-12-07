@@ -158,6 +158,25 @@ def load_hdr10plus_module():
     return module
 
 
+def ensure_hevc_config(path, module=None):
+    """Rebuild an empty HEVC hvcC box written by a broken muxer.
+
+    Returns True when the output is usable (including files that were already
+    fine or carry no HEVC track).
+    """
+    try:
+        if module is None:
+            module = load_hdr10plus_module()
+        ok, message = module.repair_hvcc(str(path))
+    except (FileNotFoundError, OSError) as exc:
+        print(f"  Warning: could not inspect the HEVC configuration record: {exc}")
+        return True
+
+    if message:
+        print(f"  {message}")
+    return ok
+
+
 def read_text_file(path):
     """Return a log file's contents, or an empty string if it is unreadable."""
     try:
@@ -425,6 +444,13 @@ def probe_media_file(file_path):
     return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs, text_sub_info
 
 
+def is_atmos_track(audio):
+    """Return True when ffprobe or the track title identifies Dolby Atmos."""
+    profile = (audio.get("profile") or "").lower()
+    title = (audio.get("title") or "").lower()
+    return "atmos" in profile or "atmos" in title
+
+
 def format_audio_desc(a):
     """Return a human-readable description of an audio track dictionary."""
     lang = a.get("language") or "und"
@@ -442,6 +468,8 @@ def format_audio_desc(a):
         desc += f' - "{title}"'
 
     flags = []
+    if is_atmos_track(a):
+        flags.append("Atmos")
     if a.get("default"):
         flags.append("default")
     if a.get("comment"):
@@ -1157,6 +1185,14 @@ def remux_hdr10plus(
 
     module.relocate_moov(str(destination))
 
+    if not ensure_hevc_config(destination, module):
+        print(
+            "  Error: output has an unusable HEVC configuration record; "
+            "output removed."
+        )
+        destination.unlink(missing_ok=True)
+        return False
+
     problems, _ = module.verify_output(
         str(destination), info, True, bool(info["audio_streams"])
     )
@@ -1486,6 +1522,13 @@ def process_single_file(
 
     def _finish_remux():
         """Report the result and apply the opt-in source deletion."""
+        if not ensure_hevc_config(destination):
+            print(
+                "  Error: output has an unusable HEVC configuration record; "
+                "output removed."
+            )
+            destination.unlink(missing_ok=True)
+            return False
         if delete_source:
             print("  Remux complete.")
             if destination.exists() and destination.stat().st_size > 0:

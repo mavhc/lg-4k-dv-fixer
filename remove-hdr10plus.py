@@ -444,6 +444,376 @@ def _locate_video_entry(moov):
   return walk(0, len(moov), [])
 
 
+# ---------------------------------------------------------------------------
+# HEVC decoder configuration record (hvcC) repair
+# ---------------------------------------------------------------------------
+HEVC_ENTRY_TYPES = {b"hvc1", b"hev1", b"dvhe", b"dvh1"}
+HEVC_PARAMETER_TYPES = (32, 33, 34)  # VPS, SPS, PPS
+
+
+def _ebsp_to_rbsp(data):
+  """Strip the emulation-prevention bytes from an HEVC EBSP."""
+  out = bytearray()
+  zeros = 0
+  for byte in data:
+    if zeros >= 2 and byte == 0x03:
+      zeros = 0
+      continue
+    out.append(byte)
+    zeros = zeros + 1 if byte == 0 else 0
+  return bytes(out)
+
+
+class _BitReader:
+  def __init__(self, data):
+    self.data = data
+    self.pos = 0
+
+  def u(self, count):
+    value = 0
+    for _ in range(count):
+      index = self.pos >> 3
+      if index >= len(self.data):
+        raise ValueError("SPS ended before the fields were complete")
+      value = (value << 1) | ((self.data[index] >> (7 - (self.pos & 7))) & 1)
+      self.pos += 1
+    return value
+
+  def ue(self):
+    zeros = 0
+    while self.u(1) == 0:
+      zeros += 1
+      if zeros > 31:
+        raise ValueError("invalid Exp-Golomb code")
+    return (1 << zeros) - 1 + self.u(zeros)
+
+
+def parse_hevc_sps(sps):
+  """Return the profile, level, chroma and bit-depth fields of an HEVC SPS."""
+  if len(sps) < 3:
+    raise ValueError("SPS is too short")
+  # Drop the two-byte NAL unit header before reading the RBSP.
+  reader = _BitReader(_ebsp_to_rbsp(sps[2:]))
+  reader.u(4)  # sps_video_parameter_set_id
+  max_sub_layers_minus1 = reader.u(3)
+  temporal_id_nested = reader.u(1)
+  profile_space = reader.u(2)
+  tier_flag = reader.u(1)
+  profile_idc = reader.u(5)
+  compatibility = reader.u(32)
+  constraint = reader.u(48)
+  level_idc = reader.u(8)
+
+  profile_present = []
+  level_present = []
+  for _ in range(max_sub_layers_minus1):
+    profile_present.append(reader.u(1))
+    level_present.append(reader.u(1))
+  if max_sub_layers_minus1 > 0:
+    for _ in range(max_sub_layers_minus1, 8):
+      reader.u(2)  # reserved_zero_2bits
+    for index in range(max_sub_layers_minus1):
+      if profile_present[index]:
+        reader.u(88)  # sub-layer profile_tier_level without the level
+      if level_present[index]:
+        reader.u(8)
+
+  reader.ue()  # sps_seq_parameter_set_id
+  chroma_format_idc = reader.ue()
+  if chroma_format_idc == 3:
+    reader.u(1)  # separate_colour_plane_flag
+  reader.ue()  # pic_width_in_luma_samples
+  reader.ue()  # pic_height_in_luma_samples
+  if reader.u(1):  # conformance_window_flag
+    reader.ue()  # conf_win_left_offset
+    reader.ue()  # conf_win_right_offset
+    reader.ue()  # conf_win_top_offset
+    reader.ue()  # conf_win_bottom_offset
+  bit_depth_luma_minus8 = reader.ue()
+  bit_depth_chroma_minus8 = reader.ue()
+
+  return {
+      "profile_space": profile_space,
+      "tier_flag": tier_flag,
+      "profile_idc": profile_idc,
+      "compatibility": compatibility,
+      "constraint": constraint,
+      "level_idc": level_idc,
+      "chroma_format_idc": chroma_format_idc,
+      "bit_depth_luma_minus8": bit_depth_luma_minus8,
+      "bit_depth_chroma_minus8": bit_depth_chroma_minus8,
+      "num_temporal_layers": max_sub_layers_minus1 + 1,
+      "temporal_id_nested": temporal_id_nested,
+  }
+
+
+def build_hvcc_record(vps, sps, pps):
+  """Build an HEVCDecoderConfigurationRecord (a complete hvcC box)."""
+  fields = parse_hevc_sps(sps)
+  payload = bytearray()
+  payload.append(1)  # configurationVersion
+  payload.append(
+      (fields["profile_space"] << 6)
+      | (fields["tier_flag"] << 5)
+      | fields["profile_idc"]
+  )
+  payload += fields["compatibility"].to_bytes(4, "big")
+  payload += fields["constraint"].to_bytes(6, "big")
+  payload.append(fields["level_idc"])
+  payload += (0xF000).to_bytes(2, "big")  # reserved + min_spatial_segmentation_idc
+  payload.append(0xFC)  # reserved + parallelismType
+  payload.append(0xFC | (fields["chroma_format_idc"] & 0x03))
+  payload.append(0xF8 | (fields["bit_depth_luma_minus8"] & 0x07))
+  payload.append(0xF8 | (fields["bit_depth_chroma_minus8"] & 0x07))
+  payload += b"\x00\x00"  # avgFrameRate
+  payload.append(
+      ((fields["num_temporal_layers"] & 0x07) << 3)
+      | ((fields["temporal_id_nested"] & 0x01) << 2)
+      | 0x03  # lengthSizeMinusOne: 4-byte NAL lengths
+  )
+  payload.append(len(HEVC_PARAMETER_TYPES))  # numOfArrays
+  for nal_type, nal in zip(HEVC_PARAMETER_TYPES, (vps, sps, pps)):
+    payload.append(0x80 | nal_type)  # array_completeness + NAL_unit_type
+    payload += struct.pack(">H", 1)  # numNalus
+    payload += struct.pack(">H", len(nal))
+    payload += nal
+  return _make_box(b"hvcC", bytes(payload))
+
+
+def _hvcc_is_usable(payload):
+  """A usable hvcC carries at least one parameter-set array."""
+  if len(payload) < 23:
+    return False
+  return payload[22] > 0
+
+
+def _locate_hvcc(moov):
+  """Find the video hvcC box and the ancestor size fields that must grow.
+
+  Returns (size_offsets, hvcc_offset, hvcc_size, hvcc_header,
+  stbl_offset, stbl_size, stbl_header), or None.
+  """
+  def walk(start, end, ancestors):
+    for pos, box_type, size, header in iter_boxes(moov, start, end):
+      if box_type == b"stsd":
+        entry_pos = pos + header + 8
+        while entry_pos + 8 <= pos + size:
+          entry_size, entry_type = struct.unpack(
+              ">I4s", moov[entry_pos:entry_pos + 8]
+          )
+          if entry_size < 8:
+            break
+          if entry_type in HEVC_ENTRY_TYPES:
+            child_start = entry_pos + 8 + 78
+            child_end = entry_pos + entry_size
+            for cpos, ctype, csize, cheader in iter_boxes(
+                moov, child_start, child_end
+            ):
+              if ctype == b"hvcC":
+                stbl_pos = ancestors[-1]
+                stbl_size = struct.unpack(
+                    ">I", moov[stbl_pos:stbl_pos + 4]
+                )[0]
+                stbl_header = 8
+                if stbl_size == 1:
+                  stbl_size = struct.unpack(
+                      ">Q", moov[stbl_pos + 8:stbl_pos + 16]
+                  )[0]
+                  stbl_header = 16
+                return (
+                    ancestors + [pos, entry_pos],
+                    cpos, csize, cheader,
+                    stbl_pos, stbl_size, stbl_header,
+                )
+          entry_pos += entry_size
+      elif box_type in CONTAINER_TYPES:
+        found = walk(pos + header, pos + size, ancestors + [pos])
+        if found:
+          return found
+    return None
+
+  # moov is reached through the recursion below, which records its size field.
+  return walk(0, len(moov), [])
+
+
+def _hevc_parameter_sets(sample):
+  """Extract the VPS/SPS/PPS from length-prefixed HEVC NAL units."""
+  found = {}
+  pos = 0
+  while pos + 4 <= len(sample):
+    length = struct.unpack(">I", sample[pos:pos + 4])[0]
+    if length < 2 or pos + 4 + length > len(sample):
+      break
+    nal = sample[pos + 4:pos + 4 + length]
+    nal_type = (nal[0] >> 1) & 0x3F
+    if nal_type in HEVC_PARAMETER_TYPES and nal_type not in found:
+      found[nal_type] = nal
+      if len(found) == len(HEVC_PARAMETER_TYPES):
+        break
+    pos += 4 + length
+  return found
+
+
+def _parameter_sets_from_file(handle, moov, stbl_pos, stbl_size, stbl_header):
+  """Read the first video chunk and pull out its in-band parameter sets."""
+  stbl = memoryview(moov)[stbl_pos:stbl_pos + stbl_size]
+  stsz = None
+  stco = None
+  for pos, box_type, size, header in iter_boxes(stbl, stbl_header, len(stbl)):
+    if box_type == b"stsz":
+      stsz = (pos, size, header)
+    elif box_type in (b"stco", b"co64"):
+      stco = (pos, size, header)
+  if stsz is None or stco is None:
+    raise ValueError("video track has no sample table")
+
+  body = stbl[stsz[0] + stsz[2]:stsz[0] + stsz[1]]
+  constant_size = struct.unpack(">I", body[4:8])[0]
+  sample_count = struct.unpack(">I", body[8:12])[0]
+  if sample_count == 0:
+    raise ValueError("video track has no samples")
+  first_size = constant_size or struct.unpack(">I", body[12:16])[0]
+
+  body = stbl[stco[0] + stco[2]:stco[0] + stco[1]]
+  if stbl[stco[0] + 4:stco[0] + 8] == b"co64":
+    first_offset = struct.unpack(">Q", body[8:16])[0]
+  else:
+    first_offset = struct.unpack(">I", body[8:12])[0]
+
+  # Parameter sets normally sit in the first keyframe.  A 4K keyframe can be
+  # large, so read a couple of megabytes of the first chunk (which also covers
+  # several small leading samples) before giving up.
+  file_size = os.fstat(handle.fileno()).st_size
+  span = min(max(first_size, 2 << 20), max(0, file_size - first_offset))
+  handle.seek(first_offset)
+  return _hevc_parameter_sets(handle.read(span))
+
+
+def _shift_chunk_offsets(moov, delta):
+  """Move every stco/co64 entry forward by delta bytes."""
+  def walk(start, end):
+    for pos, box_type, size, header in iter_boxes(moov, start, end):
+      if box_type in (b"stco", b"co64"):
+        body = pos + header
+        count = struct.unpack(">I", moov[body + 4:body + 8])[0]
+        width = 4 if box_type == b"stco" else 8
+        fmt = ">%d%s" % (count, "I" if width == 4 else "Q")
+        values = struct.unpack(
+            fmt, moov[body + 8:body + 8 + count * width]
+        )
+        struct.pack_into(
+            fmt, moov, body + 8,
+            *(value + delta if value else value for value in values)
+        )
+      elif box_type in CONTAINER_TYPES:
+        walk(pos + header, pos + size)
+
+  walk(0, len(moov))
+
+
+def _shift_tail(handle, start, file_size, delta, chunk_size=16 << 20):
+  """Move everything from start to EOF forward by delta bytes, in place."""
+  end = file_size
+  while end > start:
+    length = min(chunk_size, end - start)
+    source = end - length
+    handle.seek(source)
+    data = handle.read(length)
+    if len(data) != length:
+      raise OSError("short read while moving the media data")
+    handle.seek(source + delta)
+    handle.write(data)
+    end = source
+
+
+def repair_hvcc(path):
+  """Rebuild a payload-less hvcC box from in-band parameter sets, in place.
+
+  Returns (ok, message).  ok is True when the file needs no repair or was
+  repaired successfully; message describes a change, or the reason for
+  failure.  Media data is moved in place, so no second full-size file is
+  needed even when the index sits before mdat.
+  """
+  try:
+    file_size = os.path.getsize(path)
+    with open(path, "r+b") as handle:
+      boxes = list(top_level_boxes(handle, file_size))
+      kinds = {box[1] for box in boxes}
+      if kinds & {b"moof", b"mvex"}:
+        return True, None  # fragmented MP4: not the layout we repair
+      moov = next((box for box in boxes if box[1] == b"moov"), None)
+      mdat = next((box for box in boxes if box[1] == b"mdat"), None)
+      if moov is None or mdat is None:
+        return True, None  # not a plain MP4, so nothing to check
+
+      moov_offset, _, moov_size, _ = moov
+      mdat_offset = mdat[0]
+      handle.seek(moov_offset)
+      moov_data = bytearray(handle.read(moov_size))
+      if len(moov_data) != moov_size:
+        return False, "could not read the MP4 index (moov box)"
+
+      located = _locate_hvcc(moov_data)
+      if located is None:
+        return True, None  # AVC track or no hvcC box: not ours to fix
+      (size_offsets, hvcc_offset, hvcc_size, hvcc_header,
+       stbl_pos, stbl_size, stbl_header) = located
+
+      payload = bytes(
+          moov_data[hvcc_offset + hvcc_header:hvcc_offset + hvcc_size]
+      )
+      if _hvcc_is_usable(payload):
+        return True, None
+
+      parameters = _parameter_sets_from_file(
+          handle, moov_data, stbl_pos, stbl_size, stbl_header
+      )
+      missing = [t for t in HEVC_PARAMETER_TYPES if t not in parameters]
+      if missing:
+        return False, (
+            "hvcC has no decoder configuration and the first video samples "
+            "carry no VPS/SPS/PPS to rebuild it from"
+        )
+
+      new_hvcc = build_hvcc_record(
+          parameters[32], parameters[33], parameters[34]
+      )
+      delta = len(new_hvcc) - hvcc_size
+      if delta <= 0:
+        return False, "rebuilt hvcC is not larger than the broken box"
+
+      moov_data[hvcc_offset:hvcc_offset + hvcc_size] = new_hvcc
+      for offset in size_offsets:
+        size32 = struct.unpack(">I", moov_data[offset:offset + 4])[0]
+        if size32 == 1:
+          size64 = struct.unpack(">Q", moov_data[offset + 8:offset + 16])[0]
+          struct.pack_into(">Q", moov_data, offset + 8, size64 + delta)
+        else:
+          struct.pack_into(">I", moov_data, offset, size32 + delta)
+
+      if moov_offset < mdat_offset:
+        # faststart layout: growing moov pushes the media data forward.
+        _shift_chunk_offsets(moov_data, delta)
+        _shift_tail(handle, moov_offset + moov_size, file_size, delta)
+        handle.seek(moov_offset)
+        handle.write(moov_data)
+      else:
+        if not _replace_moov(
+            handle, moov_offset, moov_size, moov_data, file_size
+        ):
+          return False, "could not write the rebuilt hvcC box"
+
+      handle.flush()
+      os.fsync(handle.fileno())
+      return True, (
+          "hvcC had no HEVC parameter sets; rebuilt it from the in-band "
+          "VPS/SPS/PPS (%d -> %d bytes, chunk offsets shifted by %+d)"
+          % (hvcc_size, len(new_hvcc), delta)
+      )
+  except (OSError, ValueError, struct.error) as exc:
+    return False, f"could not rebuild the HEVC configuration record: {exc}"
+
+
 def inject_dovi_box(path, box):
   """Insert dvvC/dvcC into the video sample entry of an MP4.
 

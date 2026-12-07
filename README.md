@@ -24,7 +24,7 @@ video files, and low memory/disk use.
 
 | File | Purpose |
 | --- | --- |
-| `mp4ify.py` | Batch-organises TV episodes and films into MP4 files for a media library. Tags HEVC as `hvc1`, converts text subtitles to `mov_text`, strips chapters by default, and optionally removes HDR10+ while keeping Dolby Vision. |
+| `mp4ify.py` | Batch-organises TV episodes and films into MP4 files for a media library. Tags HEVC as `hvc1`, converts text subtitles to `mov_text`, strips chapters by default, repairs an empty HEVC `hvcC` box, and optionally removes HDR10+ while keeping Dolby Vision. |
 | `remove-hdr10plus.py` | Standalone streaming HDR10+ stripper for Dolby Vision HEVC sources. Pipes `ffmpeg -> dovi_tool -> ffmpeg`, restores the Dolby Vision configuration record (`dvvC`/`dvcC`), and repairs B-frame presentation timing. |
 | `check_mp4.py` | Integrity checker: container structure, HDR/DV metadata, decode errors, frozen frames, PTS discontinuities, and audio decode. |
 | `fix_subtitles.py` | Repairs `.srt` files: mojibake, smart quotes/typography, and UTF-8 BOM, with optional ASCII transliteration. |
@@ -68,7 +68,7 @@ Useful options:
 | `--subs-langs eng,en` | Embed only these subtitle languages (ISO 639-1 or 639-2). Keeps the track count low. |
 | `--all-subs` | Embed every subtitle language. A release with more than 8 tracks keeps only the audio language unless this is set. |
 | `--flat` | Do not create subdirectories for films. |
-| `-a`, `--select-audio` | Prompt for which audio track to keep. |
+| `-a`, `--select-audio` | Prompt for which audio track to keep. Tracks carrying Dolby Atmos are marked `[Atmos]`. |
 | `--audio-track N` | Non-interactive audio track selection. |
 | `--keep-chapters` | Keep chapter markers (default strips them). |
 | `--remove-hdr10plus` | Strip HDR10+ from Dolby Vision HEVC while keeping Dolby Vision. |
@@ -294,6 +294,26 @@ Positive audio start offsets make ffmpeg insert an empty edit, which some LG
 sets refuse to play (silent output, no Dolby Digital lock over ARC). The tools
 clamp those offsets so the audio track starts at zero. Atmos is carried as
 E-AC-3, which older receivers accept over plain ARC.
+
+When `-a` lists the tracks from a release, an Atmos track is marked `[Atmos]`
+(the label comes from ffprobe's profile or the track title), so the right one
+is easy to pick without guessing from bitrate alone.
+
+### Empty HEVC configuration record
+
+A broken muxer can leave the video sample entry's `hvcC` box eight bytes long
+with no payload, even though the VPS, SPS and PPS are present in the first
+video sample. FFmpeg then fails with `No start code is found` and the TV
+refuses the file, while the media data itself is intact.
+
+After remuxing, `mp4ify.py` checks the `hvcC` and rebuilds it from the in-band
+parameter sets when needed. The profile, tier, compatibility flags, constraint
+flags, level, chroma format and bit depths are read from the SPS rather than
+hardcoded, so Main 10 and other HEVC profiles are handled correctly. The new
+box grows the index, every ancestor box size is updated and all chunk offsets
+are shifted; media data is moved in place, so no second full-size file is
+written. Dolby Vision stays untouched, and `remove-hdr10plus.py` exposes the
+same repair through `repair_hvcc()`.
 
 ## Safety notes
 
