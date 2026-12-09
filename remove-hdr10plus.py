@@ -1991,7 +1991,7 @@ def build_cut_config(frame_count, starts, level1, level2, level5, level6,
   return len(shots)
 
 
-def prepare_dv_at_cuts(source, info, work_dir):
+def prepare_dv_at_cuts(source, info, work_dir, crop=False):
   """Rebuild the source RPU from per-shot averages and map it for injection."""
   source_rpu = os.path.join(work_dir, "source.rpu")
   extract_log = os.path.join(work_dir, "ffmpeg_extract_rpu.log")
@@ -2043,6 +2043,11 @@ def prepare_dv_at_cuts(source, info, work_dir):
   print(f"  Found {len(starts) - 1} cuts in {frame_count} frames.")
 
   level1, level2, level5, level6 = extract_dv_levels(source_rpu, work_dir)
+  if crop:
+    # The video was cropped to the active picture, so the old letterbox
+    # offsets describe bars that no longer exist.
+    level5 = {column: 0 for column in LEVEL5_COLUMNS}
+    print("  Resetting Dolby Vision active-area metadata to zero...")
 
   config_path = os.path.join(work_dir, "dv_cuts.json")
   shot_count = build_cut_config(
@@ -2079,7 +2084,7 @@ def prepare_dv_at_cuts(source, info, work_dir):
 
 
 def remux_streaming(source, info, audio_path, output_path, use_dovi_tool,
-                    work_dir, dv_cuts=None):
+                    work_dir, dv_cuts=None, crop=False):
   """Run ffmpeg -> dovi_tool -> ffmpeg as a three-process pipeline."""
   video_index = info["video_index"]
   rate = rate_arg(info["rate"])
@@ -2218,8 +2223,12 @@ def remux_streaming(source, info, audio_path, output_path, use_dovi_tool,
     )
 
     if use_dovi_tool:
+      dovi_cmd = ["dovi_tool", "--drop-hdr10plus"]
+      if crop:
+        dovi_cmd.append("--crop")
+      dovi_cmd += ["convert", "-", "-o", "/dev/stdout"]
       p_dovi = subprocess.Popen(
-          ["dovi_tool", "--drop-hdr10plus", "convert", "-", "-o", "/dev/stdout"],
+          dovi_cmd,
           stdin=p_extract.stdout,
           stdout=subprocess.PIPE,
           stderr=dovi_log_file,
@@ -2409,6 +2418,16 @@ def main():
           "pass to detect the cuts."
       ),
   )
+  parser.add_argument(
+      "--dv-crop",
+      action="store_true",
+      help=(
+          "Reset Dolby Vision Level 5 active-area offsets to zero.  Use this "
+          "for releases cropped from a letterboxed master: the RPU still "
+          "describes the old black bars and Dolby Vision TVs (e.g. LG C9) "
+          "may crop or zoom the already-cropped picture."
+      ),
+  )
   args = parser.parse_args()
 
   input_path = os.path.abspath(args.input_file)
@@ -2457,6 +2476,8 @@ def main():
 
   if args.dv_at_cuts and not use_dovi_tool:
     die("--dv-at-cuts needs a Dolby Vision source.")
+  if args.dv_crop and not use_dovi_tool:
+    die("--dv-crop needs a Dolby Vision source.")
 
   print(f"Input:  {input_path}")
   print(f"Output: {output_path}")
@@ -2509,7 +2530,11 @@ def main():
     dv_cuts = None
     if args.dv_at_cuts:
       print("Rebuilding Dolby Vision metadata at shot changes...")
-      dv_cuts = prepare_dv_at_cuts(input_path, info, work_dir)
+      dv_cuts = prepare_dv_at_cuts(
+          input_path, info, work_dir, crop=args.dv_crop
+      )
+    elif args.dv_crop:
+      print("Resetting Dolby Vision active-area metadata to zero...")
     mux_rc, dovi_rc, extract_rc = remux_streaming(
         input_path,
         info,
@@ -2518,6 +2543,7 @@ def main():
         use_dovi_tool,
         work_dir,
         dv_cuts=dv_cuts,
+        crop=args.dv_crop,
     )
 
     if mux_rc != 0 or dovi_rc != 0 or extract_rc != 0:

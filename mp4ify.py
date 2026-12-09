@@ -898,13 +898,16 @@ def remux_hdr10plus(
     keep_chapters,
     duration_secs,
     dv_at_cuts=False,
+    dv_crop=False,
+    drop_hdr10plus=True,
 ):
     """Stream HEVC through dovi_tool and mux straight into the final MP4.
 
     No full-size intermediate video or audio file is created: ffmpeg pipes the
-    primary HEVC stream through dovi_tool (which drops HDR10+ metadata) into a
-    second ffmpeg that muxes the original audio/subtitles.  Neither the input
-    file nor any temp media file persists.
+    primary HEVC stream through dovi_tool (optionally dropping HDR10+ and/or
+    resetting Dolby Vision active-area metadata) into a second ffmpeg that
+    muxes the original audio/subtitles.  Neither the input file nor any temp
+    media file persists.
     """
     module = load_hdr10plus_module()
     if not shutil.which("dovi_tool"):
@@ -1045,7 +1048,7 @@ def remux_hdr10plus(
         print("  Rebuilding Dolby Vision metadata at shot changes...")
         try:
             dv_cuts = module.prepare_dv_at_cuts(
-                str(file_path), info, work_dir
+                str(file_path), info, work_dir, crop=dv_crop
             )
         except SystemExit:
             print("  Error: could not rebuild the Dolby Vision metadata.")
@@ -1068,8 +1071,14 @@ def remux_hdr10plus(
             stderr=log_files["extract"],
         )
         procs.append(p_extract)
+        dovi_cmd = ["dovi_tool"]
+        if drop_hdr10plus:
+            dovi_cmd.append("--drop-hdr10plus")
+        if dv_crop:
+            dovi_cmd.append("--crop")
+        dovi_cmd += ["convert", "-", "-o", "/dev/stdout"]
         p_dovi = subprocess.Popen(
-            ["dovi_tool", "--drop-hdr10plus", "convert", "-", "-o", "/dev/stdout"],
+            dovi_cmd,
             stdin=p_extract.stdout,
             stdout=subprocess.PIPE,
             stderr=log_files["dovi"],
@@ -1216,6 +1225,7 @@ def process_single_file(
     keep_chapters=False,
     remove_hdr10plus=False,
     dv_at_cuts=False,
+    dv_crop=False,
     subs_langs=None,
     all_subs=False,
 ):
@@ -1361,20 +1371,33 @@ def process_single_file(
                 )
     total_subs = len(active_text_subs) + len(external_subs)
 
-    # HDR10+ removal (opt-in): requires HEVC and Dolby Vision metadata.
+    # HDR10+ / Dolby Vision processing (opt-in): requires HEVC and DV metadata.
+    requested = [
+        label
+        for label, enabled in (
+            ("HDR10+ removal", remove_hdr10plus),
+            ("--dv-at-cuts", dv_at_cuts),
+            ("--dv-crop", dv_crop),
+        )
+        if enabled
+    ]
+    requested_text = ", ".join(requested)
     use_hdr10plus = False
     hdr_info = None
     hdr_dovi_box = None
-    if remove_hdr10plus or dv_at_cuts:
+    if requested:
         if not is_hevc:
-            print("  Note: HDR10+ removal and --dv-at-cuts need HEVC video; remuxing without them.")
+            print(
+                f"  Note: {requested_text} need HEVC video; "
+                "remuxing without them."
+            )
         elif dry_run:
             if has_dovi:
                 use_hdr10plus = True
             else:
                 print(
-                    "  Note: no Dolby Vision metadata found; "
-                    "HDR10+ removal skipped."
+                    f"  Note: no Dolby Vision metadata found; "
+                    f"{requested_text} skipped."
                 )
         else:
             try:
@@ -1394,8 +1417,8 @@ def process_single_file(
             if hdr_info is not None:
                 if hdr_info["dovi"] is None:
                     print(
-                        "  Note: no Dolby Vision metadata found; "
-                        "HDR10+ removal skipped."
+                        f"  Note: no Dolby Vision metadata found; "
+                        f"{requested_text} skipped."
                     )
                 else:
                     hdr_dovi_box = hdr_module.extract_dovi_box(
@@ -1429,15 +1452,18 @@ def process_single_file(
         else:
             print(f"  [DRY RUN] Video stream: {v_idx_str}")
 
-        if remove_hdr10plus or dv_at_cuts:
+        if remove_hdr10plus or dv_at_cuts or dv_crop:
             if use_hdr10plus:
-                print("  [DRY RUN] HDR10+: strip HDR10+ metadata, keep Dolby Vision (streamed through dovi_tool)")
+                if remove_hdr10plus:
+                    print("  [DRY RUN] HDR10+: strip HDR10+ metadata, keep Dolby Vision (streamed through dovi_tool)")
                 if dv_at_cuts:
                     print("  [DRY RUN] Dolby Vision: rebuild metadata so it only changes at shot cuts")
+                if dv_crop:
+                    print("  [DRY RUN] Dolby Vision: reset active-area metadata to zero (no letterbox bars)")
             elif not is_hevc:
-                print("  [DRY RUN] HDR10+: skipped (source video is not HEVC)")
+                print("  [DRY RUN] HDR10+ / Dolby Vision processing: skipped (source video is not HEVC)")
             else:
-                print("  [DRY RUN] HDR10+: skipped (no Dolby Vision metadata)")
+                print("  [DRY RUN] HDR10+ / Dolby Vision processing: skipped (no Dolby Vision metadata)")
 
         if not keep_chapters:
             print("  [DRY RUN] Chapters: Stripping chapter markers (-map_chapters -1) to prevent webOS pause bug")
@@ -1545,7 +1571,12 @@ def process_single_file(
         return True
 
     if use_hdr10plus and hdr_info is not None:
-        print("  Removing HDR10+ metadata (Dolby Vision preserved, streamed through dovi_tool)...")
+        if remove_hdr10plus:
+            print("  Removing HDR10+ metadata (Dolby Vision preserved, streamed through dovi_tool)...")
+        if dv_at_cuts:
+            print("  Rebuilding Dolby Vision metadata at shot changes (streamed through dovi_tool)...")
+        if dv_crop:
+            print("  Resetting Dolby Vision active-area metadata (streamed through dovi_tool)...")
         try:
             ok = remux_hdr10plus(
                 file_path,
@@ -1560,6 +1591,8 @@ def process_single_file(
                 keep_chapters,
                 duration_secs,
                 dv_at_cuts=dv_at_cuts,
+                dv_crop=dv_crop,
+                drop_hdr10plus=remove_hdr10plus or dv_at_cuts,
             )
         except (FileNotFoundError, OSError) as exc:
             print(f"  Error during HDR10+ remux: {exc}")
@@ -1803,6 +1836,17 @@ if __name__ == "__main__":
             "processing for HEVC sources"
         ),
     )
+    parser.add_argument(
+        "--dv-crop",
+        action="store_true",
+        help=(
+            "Reset Dolby Vision Level 5 active-area offsets to zero.  Use "
+            "this for releases cropped from a letterboxed master: the RPU "
+            "still describes the old black bars and Dolby Vision TVs (e.g. "
+            "LG C9) may crop or zoom the already-cropped picture.  Implies "
+            "Dolby Vision processing for HEVC sources"
+        ),
+    )
 
     if len(sys.argv) == 1:
         parser.print_help()
@@ -1888,6 +1932,7 @@ if __name__ == "__main__":
             keep_chapters=args.keep_chapters,
             remove_hdr10plus=args.remove_hdr10plus,
             dv_at_cuts=args.dv_at_cuts,
+            dv_crop=args.dv_crop,
             subs_langs=subs_langs,
             all_subs=args.all_subs,
         ):

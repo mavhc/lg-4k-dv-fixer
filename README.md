@@ -73,6 +73,7 @@ Useful options:
 | `--keep-chapters` | Keep chapter markers (default strips them). |
 | `--remove-hdr10plus` | Strip HDR10+ from Dolby Vision HEVC while keeping Dolby Vision. |
 | `--dv-at-cuts` | Rebuild Dolby Vision metadata so it only changes at real shot cuts (fixes brightness pumping; implies Dolby Vision processing). |
+| `--dv-crop` | Reset Dolby Vision Level 5 active-area offsets to zero for releases cropped from a letterboxed master (fixes DV zoom/crop on LG C9). |
 | `--skip-space-check` | Bypass the free-space estimate. |
 
 ### Remove HDR10+ from a single file
@@ -246,6 +247,27 @@ are unchanged; only the RPU differs.
 ```bash
 ./mp4ify.py -b /path/to/library --dv-at-cuts -i Show.S01E01.mkv
 ./remove-hdr10plus.py --dv-at-cuts -k input.mp4
+```
+
+### Dolby Vision active-area metadata (wrong aspect ratio)
+
+A release cropped from a letterboxed 3840x2160 master to, say, 3840x1600
+often keeps the original Dolby Vision Level 5 metadata. L5 still describes the
+276-pixel black bars top and bottom of the old canvas, even though the video
+no longer has them. Dolby Vision TVs such as the LG C9 use L5 to work out the
+active picture area, so they remove the non-existent bars again and zoom or
+crop the real picture. The container's own aspect ratio is correct, which is
+why the same file looks fine on a player that ignores L5.
+
+`--dv-crop` rewrites L5 to zero while streaming the video through
+`dovi_tool --crop`, so the TV treats the full frame as active. It works with
+both scripts and can be combined with `--dv-at-cuts` (the rebuilt RPU then
+uses zero L5 offsets). Without `--remove-hdr10plus`, `mp4ify.py` leaves the
+HDR10+ metadata in place; `remove-hdr10plus.py` always strips it.
+
+```bash
+./mp4ify.py -b /path/to/library --dv-crop -i Show.S01E01.mkv
+./remove-hdr10plus.py --dv-crop -k input.mp4
 ```
 
 Because the video arrives as a pipe, ffmpeg also cannot know the original
