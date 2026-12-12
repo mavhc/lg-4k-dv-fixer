@@ -501,6 +501,63 @@ def probe_media_file(file_path):
     return metadata, text_sub_indices, skipped_bitmap_count, duration, True, tags_lower, is_hevc, has_dovi, audio_streams, primary_video_idx, text_sub_langs, text_sub_info
 
 
+def probe_chapters(file_path):
+    """Return the source file's chapters as (start, end, title) tuples."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_chapters",
+                str(file_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(result.stdout or "{}")
+    except (
+        subprocess.SubprocessError,
+        FileNotFoundError,
+        ValueError,
+        json.JSONDecodeError,
+    ):
+        return []
+
+    chapters = []
+    for chapter in data.get("chapters", []):
+        try:
+            start = float(chapter["start_time"])
+            end = float(chapter["end_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        title = (chapter.get("tags") or {}).get("title", "")
+        chapters.append((start, end, title))
+    return chapters
+
+
+def plan_chapter_mode(source_chapters, keep_chapters, replace_chapters, interactive):
+    """Decide what to do with chapters already present in the source.
+
+    Returns one of:
+        ``detect``  - no source chapters, run detection and write them
+        ``keep``    - keep the source chapters, skip detection
+        ``replace`` - run detection and replace the source chapters
+        ``ask``     - ask the user (pass ``keep``/``replace`` back in)
+    """
+    if not source_chapters:
+        return "detect"
+    if keep_chapters:
+        return "keep"
+    if replace_chapters:
+        return "replace"
+    return "ask" if interactive else "keep"
+
+
+
 def is_atmos_track(audio):
     """Return True when ffprobe or the track title identifies Dolby Atmos."""
     profile = (audio.get("profile") or "").lower()
@@ -590,6 +647,31 @@ def prompt_user_select_audio(audio_streams, filename):
                 print(f"  Please enter a number between 0 and {len(audio_streams)-1}, or 'a'.")
         except ValueError:
             print(f"  Invalid choice '{user_input}'. Please enter a track number or 'a'.")
+
+
+def prompt_user_chapter_action(count, filename):
+    """Ask whether to keep the source chapters or replace them.
+
+    Keeping is the default so a file is never stripped just to have a
+    slightly different set of markers added back.
+    """
+    print(f"  '{filename}' already has {count} chapter marker(s).")
+    print("    [k] Keep the existing chapters (default)")
+    print("    [r] Replace them with newly detected chapters")
+    while True:
+        try:
+            answer = input("  Keep or replace chapters? [K/r]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n  Keeping existing chapters.")
+            return "keep"
+        if answer in ("", "k", "keep"):
+            print("  Keeping existing chapters.")
+            return "keep"
+        if answer in ("r", "replace"):
+            print("  Replacing existing chapters with detected ones.")
+            return "replace"
+        print("  Please answer 'k' to keep or 'r' to replace.")
+
 
 
 def get_metadata_via_ffprobe(file_path):
@@ -1292,6 +1374,7 @@ def process_single_file(
     subs_langs=None,
     all_subs=False,
     detect_chapters=False,
+    replace_chapters=False,
 ):
     file_path = Path(input_file).resolve()
     base = Path(base_path).resolve()
@@ -1479,10 +1562,28 @@ def process_single_file(
                     else:
                         use_hdr10plus = True
 
-    # Optional automatic chapter detection (opt-in).  Detection runs before the
-    # dry-run summary so previews show the planned chapters.
+    # Optional automatic chapter detection (opt-in).  If the source already
+    # carries chapters, ask before doing any work: stripping a reasonable set
+    # of source chapters just to add detected ones back is usually a downgrade.
+    # Existing chapters are kept by default.
     chapters_list = []
     chapters_file = None
+    source_chapters = probe_chapters(file_path) if detect_chapters else []
+    preserve_source_chapters = keep_chapters
+    if detect_chapters:
+        interactive = sys.stdin.isatty() and not dry_run
+        mode = plan_chapter_mode(
+            source_chapters, keep_chapters, replace_chapters, interactive
+        )
+        if mode == "ask":
+            mode = prompt_user_chapter_action(
+                len(source_chapters), file_path.name
+            )
+        if mode == "keep":
+            preserve_source_chapters = True
+            detect_chapters = False
+        elif mode == "replace":
+            preserve_source_chapters = False
     if detect_chapters:
         try:
             chapters_module = load_chapters_module()
@@ -1492,6 +1593,8 @@ def process_single_file(
                 "continuing without chapters."
             )
             detect_chapters = False
+            if source_chapters:
+                preserve_source_chapters = True
     if detect_chapters:
         if not duration_secs:
             print("  Chapter detection: skipped (unknown duration).")
@@ -1538,6 +1641,12 @@ def process_single_file(
                 )
             else:
                 print("  Chapter detection: no markers found.")
+                if source_chapters:
+                    preserve_source_chapters = True
+                    print(
+                        f"  Keeping the existing {len(source_chapters)} "
+                        "source chapter(s) instead."
+                    )
 
     if dry_run:
         if media_type == "episode":
@@ -1572,17 +1681,24 @@ def process_single_file(
             else:
                 print("  [DRY RUN] HDR10+ / Dolby Vision processing: skipped (no Dolby Vision metadata)")
 
-        if detect_chapters and chapters_list:
-            print("  [DRY RUN] Chapters: Would write detected chapters (replacing any source chapters)")
-        elif detect_chapters:
-            if keep_chapters:
-                print("  [DRY RUN] Chapters: Detection found none; preserving source chapters")
+        if chapters_list:
+            replaced = " (replacing the source chapters)" if source_chapters else ""
+            print(
+                f"  [DRY RUN] Chapters: Would write {len(chapters_list)} "
+                f"detected chapter(s){replaced}"
+            )
+        elif preserve_source_chapters:
+            if source_chapters:
+                print(
+                    f"  [DRY RUN] Chapters: Keeping the existing "
+                    f"{len(source_chapters)} source chapter(s)"
+                )
             else:
-                print("  [DRY RUN] Chapters: Detection found none; stripping chapter markers")
-        elif not keep_chapters:
-            print("  [DRY RUN] Chapters: Stripping chapter markers (-map_chapters -1) to prevent webOS pause bug")
+                print("  [DRY RUN] Chapters: Preserving chapter markers")
+        elif detect_chapters:
+            print("  [DRY RUN] Chapters: Detection found none; stripping chapter markers")
         else:
-            print("  [DRY RUN] Chapters: Preserving chapter markers")
+            print("  [DRY RUN] Chapters: Stripping chapter markers (-map_chapters -1) to prevent webOS pause bug")
 
         if selected_audio is not None and selected_audio != "all":
             print(f"  [DRY RUN] Audio: Keeping single track [{selected_audio['audio_index']}] {format_audio_desc(selected_audio)}")
@@ -1644,20 +1760,23 @@ def process_single_file(
     print(f"  Remuxing to MP4: {destination.name}")
     if is_hevc:
         print("  Tagging HEVC video stream as hvc1 (Apple/Smart TV compatible, avoiding hev1)")
-    if detect_chapters and chapters_list:
+    if chapters_list:
         fd, tmp_path = tempfile.mkstemp(prefix="chapters-", suffix=".ffmeta")
         os.close(fd)
         chapters_file = Path(tmp_path)
         chapters_module.write_ffmetadata(chapters_list, chapters_file)
+        replaced = " (replacing the source chapters)" if source_chapters else ""
         print(
-            f"  Writing {len(chapters_list)} detected chapter(s) "
-            "(replacing any source chapters)"
+            f"  Writing {len(chapters_list)} detected chapter(s){replaced}"
         )
-    elif detect_chapters and keep_chapters:
-        print("  Chapter detection found no markers; preserving source chapters")
-    elif detect_chapters:
-        print("  Chapter detection found no markers; stripping chapter markers")
-    elif not keep_chapters:
+    elif preserve_source_chapters:
+        if source_chapters:
+            print(
+                f"  Keeping the existing {len(source_chapters)} source chapter(s)"
+            )
+        else:
+            print("  Preserving source chapters")
+    else:
         print("  Stripping chapter markers (avoids smart TV / webOS playback pause bug)")
     if selected_audio is not None and selected_audio != "all":
         print(f"  Keeping single audio track: [{selected_audio['audio_index']}] {format_audio_desc(selected_audio)}")
@@ -1717,7 +1836,7 @@ def process_single_file(
                 active_text_subs,
                 probe_ok,
                 external_subs,
-                keep_chapters,
+                preserve_source_chapters,
                 duration_secs,
                 dv_at_cuts=dv_at_cuts,
                 dv_crop=dv_crop,
@@ -1778,7 +1897,7 @@ def process_single_file(
     # Write detected chapters, or strip/preserve source chapters as requested.
     if chapters_file is not None:
         ffmpeg_cmd.extend(["-map_chapters", str(1 + len(external_subs))])
-    elif not keep_chapters:
+    elif not preserve_source_chapters:
         ffmpeg_cmd.extend(["-map_chapters", "-1"])
 
     # Codecs: stream copy video and audio
@@ -1962,7 +2081,18 @@ if __name__ == "__main__":
             "Detect and write chapters during the remux: intro/title sequence "
             "(cross-episode Chromaprint audio matching), recap (subtitle "
             "phrase), end credits and mid-credits scenes (black-frame "
-            "heuristics).  Opt-in; generated chapters replace source chapters."
+            "heuristics).  Opt-in.  If the source already has chapters they "
+            "are kept by default (and detection is skipped); pass "
+            "--replace-chapters to overwrite them."
+        ),
+    )
+    parser.add_argument(
+        "--replace-chapters",
+        action="store_true",
+        help=(
+            "With --detect-chapters, replace chapters already present in the "
+            "source with detected ones.  Without it (or in non-interactive "
+            "runs) existing source chapters are kept."
         ),
     )
     parser.add_argument(
@@ -2086,6 +2216,7 @@ if __name__ == "__main__":
             subs_langs=subs_langs,
             all_subs=args.all_subs,
             detect_chapters=args.detect_chapters,
+            replace_chapters=args.replace_chapters,
         ):
             successful += 1
 

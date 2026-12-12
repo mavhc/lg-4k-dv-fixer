@@ -71,8 +71,9 @@ Useful options:
 | `--flat` | Do not create subdirectories for films. |
 | `-a`, `--select-audio` | Prompt for which audio track to keep. Tracks carrying Dolby Atmos are marked `[Atmos]`. |
 | `--audio-track N` | Non-interactive audio track selection. |
-| `--keep-chapters` | Keep chapter markers (default strips them). |
-| `--detect-chapters` | Detect and write chapters during the remux: intro, recap, end credits and mid-credits scenes. Generated chapters replace source chapters. |
+| `--keep-chapters` | Keep chapter markers instead of stripping them (the default outside chapter detection). |
+| `--detect-chapters` | Detect and write chapters during the remux: intro, recap, end credits and mid-credits scenes. Chapters already in the source are kept by default; see `--replace-chapters`. |
+| `--replace-chapters` | With `--detect-chapters`, replace chapters already present in the source instead of keeping them. |
 | `--remove-hdr10plus` | Strip HDR10+ from Dolby Vision HEVC while keeping Dolby Vision. |
 | `--dv-at-cuts` | Rebuild Dolby Vision metadata so it only changes at real shot cuts (fixes brightness pumping; implies Dolby Vision processing). |
 | `--dv-crop` | Reset Dolby Vision Level 5 active-area offsets to zero for releases cropped from a letterboxed master (fixes DV zoom/crop on LG C9). |
@@ -318,8 +319,17 @@ to screen a library before playback.
 `--detect-chapters` is opt-in. It runs before the remux, works out a set of
 markers, and writes them into the MP4 in the same pass (via a temporary
 `ffmetadata` input and `-map_chapters`), so there is no second full-size file
-or extra mux. Detected chapters replace any chapters already in the source;
-combine with `--keep-chapters` and detection still wins when it finds markers.
+or extra mux.
+
+**Chapters already in the source are kept by default.** There is no point
+stripping a good set of chapter markers only to add a slightly different set
+back, so when `--detect-chapters` sees source chapters it asks whether to keep
+them or replace them with detected ones; keeping is the default and no
+detection is run unless you choose replace. In non-interactive runs (scripts,
+pipes) the source chapters are kept automatically. Pass `--replace-chapters` to
+force replacement without a prompt (and `--keep-chapters` to force keeping).
+If replacement is requested but detection finds nothing, the source chapters
+are kept rather than dropped.
 
 Four kinds of marker can be found:
 
@@ -348,6 +358,7 @@ decoding the whole tail at full rate.
 
 ```bash
 ./mp4ify.py -b /path/to/library --detect-chapters -i Show.S01E01.mkv
+./mp4ify.py -b /path/to/library --detect-chapters --replace-chapters -i Show.S01E01.mkv
 ```
 
 ### Audio over ARC

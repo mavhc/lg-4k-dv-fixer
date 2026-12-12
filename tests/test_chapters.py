@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -287,6 +289,74 @@ class TestFindSiblings(unittest.TestCase):
         self.assertEqual(
             names, ["My.Show.S01E02.mkv", "My.Show.S01E03.mp4"]
         )
+
+
+class TestChapterPlan(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("mp4ify", "mp4ify.py")
+
+    def test_no_source_chapters_always_detects(self) -> None:
+        for keep in (False, True):
+            for replace in (False, True):
+                for interactive in (False, True):
+                    self.assertEqual(
+                        self.module.plan_chapter_mode(
+                            [], keep, replace, interactive
+                        ),
+                        "detect",
+                    )
+
+    def test_keep_flag_keeps_existing(self) -> None:
+        self.assertEqual(
+            self.module.plan_chapter_mode([(0, 10, "Intro")], True, False, True),
+            "keep",
+        )
+        # Keeping wins even if both flags are somehow supplied.
+        self.assertEqual(
+            self.module.plan_chapter_mode([(0, 10, "Intro")], True, True, True),
+            "keep",
+        )
+
+    def test_replace_flag_replaces_existing(self) -> None:
+        self.assertEqual(
+            self.module.plan_chapter_mode([(0, 10, "Intro")], False, True, False),
+            "replace",
+        )
+
+    def test_asks_when_interactive(self) -> None:
+        self.assertEqual(
+            self.module.plan_chapter_mode([(0, 10, "Intro")], False, False, True),
+            "ask",
+        )
+
+    def test_keeps_by_default_when_not_interactive(self) -> None:
+        self.assertEqual(
+            self.module.plan_chapter_mode([(0, 10, "Intro")], False, False, False),
+            "keep",
+        )
+
+    def test_prompt_defaults_to_keep(self) -> None:
+        from unittest import mock
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch("builtins.input", return_value=""):
+                self.assertEqual(
+                    self.module.prompt_user_chapter_action(3, "x.mkv"), "keep"
+                )
+            with mock.patch("builtins.input", return_value="k"):
+                self.assertEqual(
+                    self.module.prompt_user_chapter_action(3, "x.mkv"), "keep"
+                )
+
+    def test_prompt_can_replace(self) -> None:
+        from unittest import mock
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch("builtins.input", return_value="r"):
+                self.assertEqual(
+                    self.module.prompt_user_chapter_action(3, "x.mkv"), "replace"
+                )
 
 
 if __name__ == "__main__":
