@@ -144,6 +144,47 @@ def choose_subtitle_tracks(indices, languages, requested, audio_languages):
     return indices, None
 
 
+def drop_truncated_subtitles(indices, sub_info, duration_secs):
+    """Warn about and drop embedded subtitle tracks that end early.
+
+    A track that stops more than 20% (and at least two minutes) before the
+    video is usually truncated.  webOS can freeze or lose seeking when it
+    reaches the end of such a track, so warn and leave it out of the output.
+    """
+    kept = []
+    dropped = 0
+    for s_idx in indices:
+        info = sub_info.get(s_idx, {})
+        sub_dur = info.get("duration")
+        is_forced = info.get("forced", False)
+        if (
+            duration_secs
+            and duration_secs > 60
+            and sub_dur is not None
+            and not is_forced
+            and sub_dur < duration_secs * 0.80
+            and (duration_secs - sub_dur) > 120
+        ):
+            lang = info.get("language") or "und"
+            title = info.get("title")
+            title_str = f', "{title}"' if title else ""
+            print(
+                f"  Warning: Subtitle track #{s_idx} ({lang}{title_str}) ends at "
+                f"{format_seconds(sub_dur)} (video duration: "
+                f"{format_seconds(duration_secs)}); track appears truncated and "
+                "may freeze playback on some TVs (LG webOS). Removing it from "
+                "the output."
+            )
+            dropped += 1
+            continue
+        kept.append(s_idx)
+    if dropped:
+        print(
+            f"  Subtitles: removed {dropped} truncated track(s)."
+        )
+    return kept
+
+
 def load_hdr10plus_module():
     """Load the sibling remove-hdr10plus.py script as a module."""
     if not HDR10PLUS_SCRIPT.is_file():
@@ -1342,33 +1383,16 @@ def process_single_file(
                 f"  Subtitles: keeping {len(kept)} of {len(text_sub_indices)} "
                 f"track(s) by {reason}{hint}."
             )
+    if include_subs and active_text_subs:
+        active_text_subs = drop_truncated_subtitles(
+            active_text_subs, text_sub_info, duration_secs
+        )
     if include_subs and len(active_text_subs) > SUBTITLE_TRACK_LIMIT:
         print(
             f"  Warning: {len(active_text_subs)} embedded subtitle tracks; "
             "some TVs (LG webOS) fail to seek in such files. "
             "Use --subs-langs or --no-subs."
         )
-    if include_subs and active_text_subs:
-        for s_idx in active_text_subs:
-            s_info = text_sub_info.get(s_idx, {})
-            sub_dur = s_info.get("duration")
-            is_forced = s_info.get("forced", False)
-            if (
-                duration_secs
-                and duration_secs > 60
-                and sub_dur is not None
-                and not is_forced
-                and sub_dur < duration_secs * 0.80
-                and (duration_secs - sub_dur) > 120
-            ):
-                lang = s_info.get("language") or "und"
-                title = s_info.get("title")
-                title_str = f', "{title}"' if title else ""
-                print(
-                    f"  Warning: Subtitle track #{s_idx} ({lang}{title_str}) ends at {format_seconds(sub_dur)} "
-                    f"(video duration: {format_seconds(duration_secs)}); "
-                    "track appears truncated and may freeze playback on some TVs (LG webOS)."
-                )
     total_subs = len(active_text_subs) + len(external_subs)
 
     # HDR10+ / Dolby Vision processing (opt-in): requires HEVC and DV metadata.

@@ -307,8 +307,9 @@ carry them.
 `mp4ify.py` also warns when a kept subtitle track ends well before the video
 (more than 20% and at least two minutes early). A track like that is usually
 truncated, and webOS can freeze or lose seeking when it reaches the end of the
-subtitles. `check_mp4.py` reports the same condition for existing files, so it
-can be used to screen a library before playback.
+subtitles, so the warning is printed and the track is dropped from the output.
+`check_mp4.py` reports the same condition for existing files, so it can be used
+to screen a library before playback.
 
 ### Audio over ARC
 
