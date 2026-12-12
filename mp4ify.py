@@ -17,6 +17,8 @@ from tqdm import tqdm
 
 
 HDR10PLUS_SCRIPT = Path(__file__).with_name("remove-hdr10plus.py")
+CHAPTERS_SCRIPT = Path(__file__).with_name("chapters.py")
+_CHAPTERS_MODULE = None
 
 
 TEXT_SUBTITLE_CODECS = {
@@ -196,6 +198,20 @@ def load_hdr10plus_module():
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def load_chapters_module():
+    """Load the sibling chapters.py helper once per process (shares its cache)."""
+    global _CHAPTERS_MODULE
+    if _CHAPTERS_MODULE is not None:
+        return _CHAPTERS_MODULE
+    if not CHAPTERS_SCRIPT.is_file():
+        raise FileNotFoundError(f"Chapter helper not found: {CHAPTERS_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("chapters", CHAPTERS_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _CHAPTERS_MODULE = module
     return module
 
 
@@ -941,6 +957,7 @@ def remux_hdr10plus(
     dv_at_cuts=False,
     dv_crop=False,
     drop_hdr10plus=True,
+    chapters_file=None,
 ):
     """Stream HEVC through dovi_tool and mux straight into the final MP4.
 
@@ -1031,6 +1048,8 @@ def remux_hdr10plus(
     mux_cmd += ["-i", str(file_path)]
     for sub_path, _ in external_subs:
         mux_cmd += ["-i", str(sub_path)]
+    if chapters_file is not None:
+        mux_cmd += ["-f", "ffmetadata", "-i", str(chapters_file)]
 
     # Video always comes from the cleaned pipe.
     mux_cmd += ["-map", "0:v:0"]
@@ -1049,7 +1068,10 @@ def remux_hdr10plus(
         for ext_idx, _ in enumerate(external_subs):
             mux_cmd += ["-map", f"{base_input + 1 + ext_idx}:0"]
 
-    if not keep_chapters:
+    if chapters_file is not None:
+        chapters_input = base_input + 1 + len(external_subs)
+        mux_cmd += ["-map_chapters", str(chapters_input)]
+    elif not keep_chapters:
         mux_cmd += ["-map_chapters", "-1"]
 
     mux_cmd += ["-c", "copy"]
@@ -1269,6 +1291,7 @@ def process_single_file(
     dv_crop=False,
     subs_langs=None,
     all_subs=False,
+    detect_chapters=False,
 ):
     file_path = Path(input_file).resolve()
     base = Path(base_path).resolve()
@@ -1456,6 +1479,66 @@ def process_single_file(
                     else:
                         use_hdr10plus = True
 
+    # Optional automatic chapter detection (opt-in).  Detection runs before the
+    # dry-run summary so previews show the planned chapters.
+    chapters_list = []
+    chapters_file = None
+    if detect_chapters:
+        try:
+            chapters_module = load_chapters_module()
+        except Exception as exc:
+            print(
+                f"  Warning: chapter detection unavailable ({exc}); "
+                "continuing without chapters."
+            )
+            detect_chapters = False
+    if detect_chapters:
+        if not duration_secs:
+            print("  Chapter detection: skipped (unknown duration).")
+        else:
+            siblings = []
+            if media_type == "episode":
+                search_dirs = [file_path.parent]
+                if target_dir.resolve() != file_path.parent.resolve():
+                    search_dirs.append(target_dir)
+                siblings = chapters_module.find_siblings(
+                    file_path,
+                    search_dirs,
+                    season_num,
+                    show_name_raw,
+                )
+                siblings = [
+                    sibling
+                    for sibling in siblings
+                    if sibling.resolve() != destination.resolve()
+                ]
+            subtitle_index = None
+            if active_text_subs:
+                subtitle_index = active_text_subs[0]
+            elif text_sub_indices:
+                subtitle_index = text_sub_indices[0]
+            try:
+                chapters_list = chapters_module.detect_for_file(
+                    file_path,
+                    duration_secs,
+                    siblings=siblings,
+                    subtitle_index=subtitle_index,
+                    is_episode=(media_type == "episode"),
+                )
+            except Exception as exc:  # detection must never block a remux
+                print(
+                    f"  Warning: chapter detection failed ({exc}); "
+                    "continuing without chapters."
+                )
+                chapters_list = []
+            if chapters_list:
+                print(
+                    "  Detected chapters: "
+                    + chapters_module.describe(chapters_list)
+                )
+            else:
+                print("  Chapter detection: no markers found.")
+
     if dry_run:
         if media_type == "episode":
             print(f"  [DRY RUN] Detected TV Episode: {show_name_raw} S{season_num:02d}E{ep_num:02d}")
@@ -1489,7 +1572,14 @@ def process_single_file(
             else:
                 print("  [DRY RUN] HDR10+ / Dolby Vision processing: skipped (no Dolby Vision metadata)")
 
-        if not keep_chapters:
+        if detect_chapters and chapters_list:
+            print("  [DRY RUN] Chapters: Would write detected chapters (replacing any source chapters)")
+        elif detect_chapters:
+            if keep_chapters:
+                print("  [DRY RUN] Chapters: Detection found none; preserving source chapters")
+            else:
+                print("  [DRY RUN] Chapters: Detection found none; stripping chapter markers")
+        elif not keep_chapters:
             print("  [DRY RUN] Chapters: Stripping chapter markers (-map_chapters -1) to prevent webOS pause bug")
         else:
             print("  [DRY RUN] Chapters: Preserving chapter markers")
@@ -1554,7 +1644,20 @@ def process_single_file(
     print(f"  Remuxing to MP4: {destination.name}")
     if is_hevc:
         print("  Tagging HEVC video stream as hvc1 (Apple/Smart TV compatible, avoiding hev1)")
-    if not keep_chapters:
+    if detect_chapters and chapters_list:
+        fd, tmp_path = tempfile.mkstemp(prefix="chapters-", suffix=".ffmeta")
+        os.close(fd)
+        chapters_file = Path(tmp_path)
+        chapters_module.write_ffmetadata(chapters_list, chapters_file)
+        print(
+            f"  Writing {len(chapters_list)} detected chapter(s) "
+            "(replacing any source chapters)"
+        )
+    elif detect_chapters and keep_chapters:
+        print("  Chapter detection found no markers; preserving source chapters")
+    elif detect_chapters:
+        print("  Chapter detection found no markers; stripping chapter markers")
+    elif not keep_chapters:
         print("  Stripping chapter markers (avoids smart TV / webOS playback pause bug)")
     if selected_audio is not None and selected_audio != "all":
         print(f"  Keeping single audio track: [{selected_audio['audio_index']}] {format_audio_desc(selected_audio)}")
@@ -1572,6 +1675,8 @@ def process_single_file(
 
     def _finish_remux():
         """Report the result and apply the opt-in source deletion."""
+        if chapters_file is not None:
+            chapters_file.unlink(missing_ok=True)
         if not ensure_hevc_config(destination):
             print(
                 "  Error: output has an unusable HEVC configuration record; "
@@ -1617,12 +1722,15 @@ def process_single_file(
                 dv_at_cuts=dv_at_cuts,
                 dv_crop=dv_crop,
                 drop_hdr10plus=remove_hdr10plus or dv_at_cuts,
+                chapters_file=chapters_file,
             )
         except (FileNotFoundError, OSError) as exc:
             print(f"  Error during HDR10+ remux: {exc}")
             ok = False
 
         if not ok:
+            if chapters_file is not None:
+                chapters_file.unlink(missing_ok=True)
             if destination.exists():
                 destination.unlink()
             return False
@@ -1638,6 +1746,10 @@ def process_single_file(
     # Add external subtitle inputs
     for sub_path, _ in external_subs:
         ffmpeg_cmd.extend(["-i", str(sub_path)])
+
+    # Generated chapter metadata is another (streamless) input.
+    if chapters_file is not None:
+        ffmpeg_cmd.extend(["-f", "ffmetadata", "-i", str(chapters_file)])
 
     # Map only primary video stream (avoiding extra video tracks / embedded cover art)
     if primary_video_idx is not None:
@@ -1663,8 +1775,10 @@ def process_single_file(
         for ext_idx, _ in enumerate(external_subs, start=1):
             ffmpeg_cmd.extend(["-map", f"{ext_idx}:0"])
 
-    # Strip chapters by default to avoid smart TV / webOS playback pause bug
-    if not keep_chapters:
+    # Write detected chapters, or strip/preserve source chapters as requested.
+    if chapters_file is not None:
+        ffmpeg_cmd.extend(["-map_chapters", str(1 + len(external_subs))])
+    elif not keep_chapters:
         ffmpeg_cmd.extend(["-map_chapters", "-1"])
 
     # Codecs: stream copy video and audio
@@ -1723,6 +1837,8 @@ def process_single_file(
     except subprocess.CalledProcessError as e:
         stderr_text = e.stderr if isinstance(e.stderr, str) else e.stderr.decode() if e.stderr else ""
         print(f"  Error during FFmpeg remux: {stderr_text.strip()}")
+        if chapters_file is not None:
+            chapters_file.unlink(missing_ok=True)
         if destination.exists():
             destination.unlink()
         return False
@@ -1838,6 +1954,16 @@ if __name__ == "__main__":
         "--keep-chapters",
         action="store_true",
         help="Preserve chapter markers in the output MP4 (default: strip chapters to prevent LG TV / webOS playback pause bug)",
+    )
+    parser.add_argument(
+        "--detect-chapters",
+        action="store_true",
+        help=(
+            "Detect and write chapters during the remux: intro/title sequence "
+            "(cross-episode Chromaprint audio matching), recap (subtitle "
+            "phrase), end credits and mid-credits scenes (black-frame "
+            "heuristics).  Opt-in; generated chapters replace source chapters."
+        ),
     )
     parser.add_argument(
         "--remove-hdr10plus",
@@ -1959,6 +2085,7 @@ if __name__ == "__main__":
             dv_crop=args.dv_crop,
             subs_langs=subs_langs,
             all_subs=args.all_subs,
+            detect_chapters=args.detect_chapters,
         ):
             successful += 1
 

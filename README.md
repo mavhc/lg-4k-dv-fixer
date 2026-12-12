@@ -26,6 +26,7 @@ video files, and low memory/disk use.
 | --- | --- |
 | `mp4ify.py` | Batch-organises TV episodes and films into MP4 files for a media library. Tags HEVC as `hvc1`, converts text subtitles to `mov_text`, strips chapters by default, repairs an empty HEVC `hvcC` box, and optionally removes HDR10+ while keeping Dolby Vision. |
 | `remove-hdr10plus.py` | Standalone streaming HDR10+ stripper for Dolby Vision HEVC sources. Pipes `ffmpeg -> dovi_tool -> ffmpeg`, restores the Dolby Vision configuration record (`dvvC`/`dvcC`), and repairs B-frame presentation timing. |
+| `chapters.py` | Opt-in chapter detection helper used by `mp4ify.py --detect-chapters`: cross-episode audio-fingerprint intro matching, subtitle-phrase recap, and black-frame end credits / mid-credits scenes. |
 | `check_mp4.py` | Integrity checker: container structure, HDR/DV metadata, decode errors, frozen frames, PTS discontinuities, and audio decode. |
 | `fix_subtitles.py` | Repairs `.srt` files: mojibake, smart quotes/typography, and UTF-8 BOM, with optional ASCII transliteration. |
 | `avctl` | CLI and web remote for the LG TV and Onkyo receiver. |
@@ -71,6 +72,7 @@ Useful options:
 | `-a`, `--select-audio` | Prompt for which audio track to keep. Tracks carrying Dolby Atmos are marked `[Atmos]`. |
 | `--audio-track N` | Non-interactive audio track selection. |
 | `--keep-chapters` | Keep chapter markers (default strips them). |
+| `--detect-chapters` | Detect and write chapters during the remux: intro, recap, end credits and mid-credits scenes. Generated chapters replace source chapters. |
 | `--remove-hdr10plus` | Strip HDR10+ from Dolby Vision HEVC while keeping Dolby Vision. |
 | `--dv-at-cuts` | Rebuild Dolby Vision metadata so it only changes at real shot cuts (fixes brightness pumping; implies Dolby Vision processing). |
 | `--dv-crop` | Reset Dolby Vision Level 5 active-area offsets to zero for releases cropped from a letterboxed master (fixes DV zoom/crop on LG C9). |
@@ -310,6 +312,43 @@ truncated, and webOS can freeze or lose seeking when it reaches the end of the
 subtitles, so the warning is printed and the track is dropped from the output.
 `check_mp4.py` reports the same condition for existing files, so it can be used
 to screen a library before playback.
+
+### Automatic chapters
+
+`--detect-chapters` is opt-in. It runs before the remux, works out a set of
+markers, and writes them into the MP4 in the same pass (via a temporary
+`ffmetadata` input and `-map_chapters`), so there is no second full-size file
+or extra mux. Detected chapters replace any chapters already in the source;
+combine with `--keep-chapters` and detection still wins when it finds markers.
+
+Four kinds of marker can be found:
+
+- **Intro / title sequence** — the first audio stream of the episode and its
+  same-season siblings are fingerprinted with ffmpeg's built-in Chromaprint
+  muxer (no `fpcalc`). A theme that repeats at a consistent position, in
+  several episodes, is the title sequence. Searching only the first twelve
+  minutes (and never more than half the runtime) avoids matching the shared
+  production logo at the end. Needs at least two sibling episodes in the
+  source or destination folder; names must contain `SxxExx`.
+- **Recap** — a "previously on …" style phrase in the first few minutes of a
+  subtitle track. Only text tracks are checked, and the result is clipped so it
+  cannot overlap the intro.
+- **End credits** — a long, almost entirely black tail that runs to the end of
+  the file. Dark live-action scenes are rejected. A bright end card in the last
+  seconds is tolerated. Credits that play over live-action video cannot be
+  found this way and are simply not marked.
+- **Mid-credits scene** — a short, colourful live-action interruption inside
+  the black credits. Credit cards are monochrome, so they are not mistaken for
+  a scene.
+
+Detection is heuristic and best-effort: when no signal is found the tool prints
+that and continues, and detection errors never block a remux. A short decode of
+the credit boundary (4 fps) keeps the marker within about a second without
+decoding the whole tail at full rate.
+
+```bash
+./mp4ify.py -b /path/to/library --detect-chapters -i Show.S01E01.mkv
+```
 
 ### Audio over ARC
 
