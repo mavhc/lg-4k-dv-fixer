@@ -323,13 +323,13 @@ or extra mux.
 
 **Chapters already in the source are kept by default.** There is no point
 stripping a good set of chapter markers only to add a slightly different set
-back, so when `--detect-chapters` sees source chapters it asks whether to keep
-them or replace them with detected ones; keeping is the default and no
-detection is run unless you choose replace. In non-interactive runs (scripts,
-pipes) the source chapters are kept automatically. Pass `--replace-chapters` to
-force replacement without a prompt (and `--keep-chapters` to force keeping).
-If replacement is requested but detection finds nothing, the source chapters
-are kept rather than dropped.
+back, so when `--detect-chapters` sees source chapters it lists their start/end
+times and titles, then asks whether to keep them or replace them with detected
+ones; keeping is the default and no detection is run unless you choose replace.
+In non-interactive runs (scripts, pipes) the source chapters are kept
+automatically. Pass `--replace-chapters` to force replacement without a prompt
+(and `--keep-chapters` to force keeping). If replacement is requested but
+detection finds nothing, the source chapters are kept rather than dropped.
 
 Four kinds of marker can be found:
 

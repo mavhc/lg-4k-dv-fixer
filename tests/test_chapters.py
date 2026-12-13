@@ -339,15 +339,26 @@ class TestChapterPlan(unittest.TestCase):
     def test_prompt_defaults_to_keep(self) -> None:
         from unittest import mock
 
-        with contextlib.redirect_stdout(io.StringIO()):
+        chapters = [
+            (0.0, 1080.0, "Chapter 1"),
+            (1080.0, 1620.0, "Chapter 2"),
+            (1620.0, 3301.0, "Chapter 3"),
+        ]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
             with mock.patch("builtins.input", return_value=""):
                 self.assertEqual(
-                    self.module.prompt_user_chapter_action(3, "x.mkv"), "keep"
+                    self.module.prompt_user_chapter_action(chapters, "x.mkv"),
+                    "keep",
                 )
             with mock.patch("builtins.input", return_value="k"):
                 self.assertEqual(
-                    self.module.prompt_user_chapter_action(3, "x.mkv"), "keep"
+                    self.module.prompt_user_chapter_action(chapters, "x.mkv"),
+                    "keep",
                 )
+        text = out.getvalue()
+        self.assertIn("0:00 - 18:00  Chapter 1", text)
+        self.assertIn("27:00 - 55:01  Chapter 3", text)
 
     def test_prompt_can_replace(self) -> None:
         from unittest import mock
@@ -355,7 +366,10 @@ class TestChapterPlan(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             with mock.patch("builtins.input", return_value="r"):
                 self.assertEqual(
-                    self.module.prompt_user_chapter_action(3, "x.mkv"), "replace"
+                    self.module.prompt_user_chapter_action(
+                        [(0.0, 10.0, "Intro")], "x.mkv"
+                    ),
+                    "replace",
                 )
 
 

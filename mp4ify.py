@@ -649,13 +649,32 @@ def prompt_user_select_audio(audio_streams, filename):
             print(f"  Invalid choice '{user_input}'. Please enter a track number or 'a'.")
 
 
-def prompt_user_chapter_action(count, filename):
+def format_timestamp(seconds):
+    """Format seconds as m:ss or h:mm:ss."""
+    total = max(0, int(round(float(seconds))))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def prompt_user_chapter_action(chapters, filename):
     """Ask whether to keep the source chapters or replace them.
 
     Keeping is the default so a file is never stripped just to have a
-    slightly different set of markers added back.
+    slightly different set of markers added back.  The existing chapters are
+    listed so it is obvious whether they describe titles/credits or are just
+    arbitrary length splits.
     """
-    print(f"  '{filename}' already has {count} chapter marker(s).")
+    count = len(chapters)
+    print(f"  '{filename}' already has {count} chapter marker(s):")
+    for index, (start, end, title) in enumerate(chapters, 1):
+        label = (title or "").strip() or "(untitled)"
+        print(
+            f"    {index:2d}. {format_timestamp(start)}"
+            f" - {format_timestamp(end)}  {label}"
+        )
     print("    [k] Keep the existing chapters (default)")
     print("    [r] Replace them with newly detected chapters")
     while True:
@@ -1576,9 +1595,7 @@ def process_single_file(
             source_chapters, keep_chapters, replace_chapters, interactive
         )
         if mode == "ask":
-            mode = prompt_user_chapter_action(
-                len(source_chapters), file_path.name
-            )
+            mode = prompt_user_chapter_action(source_chapters, file_path.name)
         if mode == "keep":
             preserve_source_chapters = True
             detect_chapters = False
