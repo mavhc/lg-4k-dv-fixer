@@ -2214,6 +2214,7 @@ if __name__ == "__main__":
             code.strip() for code in args.subs_langs.split(",") if code.strip()
         ]
 
+    run_start = time.time()
     for file_path in unique_input_files:
         if process_single_file(
             file_path,
@@ -2238,3 +2239,4 @@ if __name__ == "__main__":
             successful += 1
 
     print(f"\nFinished processing {successful}/{total} files.")
+    print(f"Total time: {format_timestamp(time.time() - run_start)}")

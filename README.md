@@ -356,6 +356,11 @@ that and continues, and detection errors never block a remux. A short decode of
 the credit boundary (4 fps) keeps the marker within about a second without
 decoding the whole tail at full rate.
 
+Detection shows progress bars for audio fingerprinting, intro matching and the
+credits scan when run in a terminal; they are suppressed automatically when
+output is redirected. At the end of a `mp4ify.py` run the total elapsed time is
+printed.
+
 ```bash
 ./mp4ify.py -b /path/to/library --detect-chapters -i Show.S01E01.mkv
 ./mp4ify.py -b /path/to/library --detect-chapters --replace-chapters -i Show.S01E01.mkv

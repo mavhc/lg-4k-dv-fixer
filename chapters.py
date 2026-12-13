@@ -25,10 +25,17 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
+
+try:
+    from tqdm import tqdm
+except ImportError:  # progress bars are optional
+    tqdm = None
 
 
 # Chromaprint produces ~8 fingerprints per second.  The exact rate is derived
@@ -97,6 +104,76 @@ def _run(cmd: list[str]) -> bytes:
     return proc.stdout
 
 
+_PROGRESS_PREFIXES = (
+    "bitrate=",
+    "total_size=",
+    "out_time_us=",
+    "out_time_ms=",
+    "out_time=",
+    "dup_frames=",
+    "drop_frames=",
+    "speed=",
+    "progress=",
+)
+
+
+def _run_progress(cmd: list[str], total: float | None, desc: str) -> bytes:
+    """Run an ffmpeg command that writes ``-progress pipe:2``, showing a bar.
+
+    ``stdout`` carries the real payload (fingerprints or raw video), so it is
+    drained by a thread while the progress lines on stderr are parsed.  Any
+    non-progress stderr line is kept and reported if the command fails.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    output: list[bytes] = []
+    errors: list[str] = []
+
+    def drain_stdout() -> None:
+        output.append(proc.stdout.read())
+        proc.stdout.close()
+
+    reader = threading.Thread(target=drain_stdout, daemon=True)
+    reader.start()
+
+    bar_total = int(total) if total and total > 0 else None
+    bar = tqdm(
+        total=bar_total,
+        desc=desc,
+        unit="s",
+        leave=False,
+        dynamic_ncols=True,
+        mininterval=0.3,
+    )
+    try:
+        for raw_line in proc.stderr:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if line.startswith("out_time_us="):
+                value = line.split("=", 1)[1]
+                if value.isdigit():
+                    seconds = int(value) / 1_000_000
+                    bar.n = min(bar.total, seconds) if bar.total else seconds
+                    bar.refresh()
+            elif line == "progress=end":
+                if bar.total:
+                    bar.n = bar.total
+                    bar.refresh()
+            elif line and not line.startswith(_PROGRESS_PREFIXES) and not line.startswith("stream_"):
+                errors.append(line)
+    finally:
+        reader.join()
+        bar.close()
+
+    returncode = proc.wait()
+    if returncode != 0:
+        message = "\n".join(errors).strip()
+        raise RuntimeError(f"{cmd[0]} failed: {message or returncode}")
+    return output[0] if output else b""
+
+
 def _media_duration(path: str | Path) -> float:
     key = str(path)
     if key in _DURATION_CACHE:
@@ -134,7 +211,12 @@ def _audio_duration(path: str | Path) -> float | None:
 # Audio fingerprint matching
 # ---------------------------------------------------------------------------
 
-def fingerprint_audio(path: str | Path) -> np.ndarray:
+def _with_progress(cmd: list[str]) -> list[str]:
+    """Insert ffmpeg's progress reporting flags after the binary name."""
+    return cmd[:1] + ["-nostats", "-progress", "pipe:2"] + cmd[1:]
+
+
+def fingerprint_audio(path: str | Path, progress: bool = False) -> np.ndarray:
     """Return the Chromaprint fingerprints of the first audio stream."""
     key = str(path)
     try:
@@ -153,7 +235,15 @@ def fingerprint_audio(path: str | Path) -> np.ndarray:
         "-f", "chromaprint", "-fp_format", "raw", "-",
     ]
     try:
-        raw = _run(cmd)
+        if progress and tqdm is not None:
+            total = _audio_duration(key) or _media_duration(key)
+            raw = _run_progress(
+                _with_progress(cmd),
+                total,
+                f"Audio {Path(key).stem[:32]}",
+            )
+        else:
+            raw = _run(cmd)
     except RuntimeError:
         raw = b""
     fingerprints = np.frombuffer(raw, dtype="<u4").copy()
@@ -369,17 +459,28 @@ def detect_intro(
     current: str | Path,
     siblings: list[str | Path],
     duration: float,
+    progress: bool = False,
 ) -> tuple[float, float] | None:
     if not siblings:
         return None
-    current_fp = fingerprint_audio(current)
+    current_fp = fingerprint_audio(current, progress=progress)
     if len(current_fp) < 16:
         return None
     rate = _fingerprint_rate(current, len(current_fp))
 
+    iterator = siblings
+    if progress and tqdm is not None:
+        iterator = tqdm(
+            siblings,
+            desc="Matching intro audio",
+            unit="ep",
+            leave=False,
+            dynamic_ncols=True,
+        )
+
     runs_per_sibling = []
-    for sibling in siblings:
-        sibling_fp = fingerprint_audio(sibling)
+    for sibling in iterator:
+        sibling_fp = fingerprint_audio(sibling, progress=progress)
         if len(sibling_fp) < 16:
             continue
         runs_per_sibling.append(shared_runs(current_fp, sibling_fp, rate))
@@ -396,6 +497,8 @@ def _keyframe_stats(
     end: float,
     width: int = 320,
     height: int = 180,
+    progress: bool = False,
+    desc: str = "Analysing credits",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (times, black_fraction, mean_luma, colourfulness) for keyframes."""
     interval = f"{start}%{end}"
@@ -411,7 +514,7 @@ def _keyframe_stats(
         [float(item["pts_time"]) for item in frames_meta if "pts_time" in item]
     )
 
-    raw = _run([
+    cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-skip_frame", "nokey",
         "-ss", f"{start}", "-t", f"{max(0.001, end - start)}",
@@ -419,7 +522,11 @@ def _keyframe_stats(
         "-map", "0:v:0",
         "-vf", f"scale={width}:{height},format=rgb24",
         "-vsync", "0", "-f", "rawvideo", "-",
-    ])
+    ]
+    if progress and tqdm is not None:
+        raw = _run_progress(_with_progress(cmd), end - start, desc)
+    else:
+        raw = _run(cmd)
     pixels = np.frombuffer(raw, dtype=np.uint8)
     frame_size = width * height * 3
     count = min(len(times), len(pixels) // frame_size)
@@ -566,6 +673,7 @@ def _refine_credits_start(
 def detect_credits(
     path: str | Path,
     duration: float,
+    progress: bool = False,
 ) -> dict[str, float | None]:
     tail = min(
         CREDITS_TAIL_MAX,
@@ -573,7 +681,9 @@ def detect_credits(
     )
     start = max(0.0, duration - tail)
     try:
-        times, black, mean, colour = _keyframe_stats(path, start, duration)
+        times, black, mean, colour = _keyframe_stats(
+            path, start, duration, progress=progress
+        )
     except RuntimeError:
         return {"credits_start": None, "mid_credits": None}
     result = credits_from_stats(times, black, mean, colour, duration)
@@ -855,12 +965,16 @@ def detect_for_file(
     siblings: list[str | Path] | None = None,
     subtitle_index: int | None = None,
     is_episode: bool = True,
+    progress: bool | None = None,
 ) -> list[dict[str, float | str]]:
     """Detect chapters for one file.  Never raises for missing signals."""
+    if progress is None:
+        progress = tqdm is not None and sys.stderr.isatty()
+
     intro = None
     if is_episode and siblings:
         try:
-            intro = detect_intro(path, siblings, duration)
+            intro = detect_intro(path, siblings, duration, progress=progress)
         except Exception:
             intro = None
 
@@ -874,7 +988,7 @@ def detect_for_file(
 
     credits: dict[str, float | None] = {"credits_start": None, "mid_credits": None}
     try:
-        credits = detect_credits(path, duration)
+        credits = detect_credits(path, duration, progress=progress)
     except Exception:
         pass
 
