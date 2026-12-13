@@ -314,6 +314,14 @@ subtitles, so the warning is printed and the track is dropped from the output.
 `check_mp4.py` reports the same condition for existing files, so it can be used
 to screen a library before playback.
 
+Foreign-parts-only tracks are the main false positive: they contain just the
+non-English dialogue, so they finish long before the video and would otherwise
+be treated as truncated. Tracks whose title contains `Foreign Parts Only`,
+`Forced`, `Signs & Songs` (and similar wording) are recognised as forced
+tracks. They are exempt from the truncation check, and the output carries the
+forced subtitle disposition so Jellyfin selects them automatically when it is
+set to play forced subtitles.
+
 ### Automatic chapters
 
 `--detect-chapters` is opt-in. It runs before the remux, works out a set of

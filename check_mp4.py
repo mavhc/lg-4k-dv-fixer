@@ -307,12 +307,29 @@ def check_container(filepath: str, probe: dict) -> CheckResult:
              f"{s.get('bit_rate', '?')} bps")
 
     subtitle_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+    # Titles used by releases for forced / foreign-parts-only / signs-and-songs
+    # tracks.  Those tracks legitimately end early, so they are not truncation.
+    forced_hints = (
+        "forced",
+        "foreign parts",
+        "foreign only",
+        "foreign dialogue",
+        "foreign language",
+        "signs & songs",
+        "signs and songs",
+        "signs/songs",
+        "signs & song",
+        "songs & signs",
+        "songs and signs",
+    )
     for s in subtitle_streams:
         stags = s.get("tags", {})
         disp = s.get("disposition", {})
         title = stags.get("title") or stags.get("TITLE") or ""
         lang = stags.get("language") or stags.get("LANGUAGE") or "und"
-        is_forced = bool(disp.get("forced", 0)) or "forced" in title.lower()
+        is_forced = bool(disp.get("forced", 0)) or any(
+            hint in title.lower() for hint in forced_hints
+        )
         sub_dur = parse_duration_seconds(stags.get("DURATION") or stags.get("duration"))
         if sub_dur is None:
             sub_dur = parse_duration_seconds(s.get("duration"))

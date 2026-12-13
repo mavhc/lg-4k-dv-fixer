@@ -58,6 +58,40 @@ BITMAP_SUBTITLE_CODECS = {
 # Keep the count small by default on releases that ship a track per language.
 SUBTITLE_TRACK_LIMIT = 8
 
+# Track titles that mean "only the non-dialogue / foreign-language bits".
+# These tracks legitimately end early, so they must never be dropped by the
+# truncation check, and they should carry the forced disposition so Jellyfin
+# selects them automatically.
+FORCED_SUBTITLE_TITLE_HINTS = (
+    "forced",
+    "foreign parts",
+    "foreign only",
+    "foreign dialogue",
+    "foreign language",
+    "signs & songs",
+    "signs and songs",
+    "signs/songs",
+    "signs & song",
+    "songs & signs",
+    "songs and signs",
+)
+
+
+def subtitle_title_is_forced(title):
+    """Return True when a subtitle track title describes a forced-only track."""
+    lowered = (title or "").lower()
+    return any(hint in lowered for hint in FORCED_SUBTITLE_TITLE_HINTS)
+
+
+def forced_subtitle_output_indices(active_text_subs, sub_info):
+    """Return output subtitle indices that should be flagged forced."""
+    forced = []
+    for out_idx, s_idx in enumerate(active_text_subs):
+        info = sub_info.get(s_idx, {})
+        if info.get("forced") or subtitle_title_is_forced(info.get("title")):
+            forced.append(out_idx)
+    return forced
+
 LANGUAGE_ALIASES = {
     "en": "eng", "fr": "fre", "de": "ger", "es": "spa", "it": "ita",
     "ja": "jpn", "ko": "kor", "pt": "por", "zh": "chi", "hi": "hin",
@@ -158,7 +192,9 @@ def drop_truncated_subtitles(indices, sub_info, duration_secs):
     for s_idx in indices:
         info = sub_info.get(s_idx, {})
         sub_dur = info.get("duration")
-        is_forced = info.get("forced", False)
+        is_forced = info.get("forced", False) or subtitle_title_is_forced(
+            info.get("title")
+        )
         if (
             duration_secs
             and duration_secs > 60
@@ -429,7 +465,7 @@ def probe_media_file(file_path):
                 sub_dur = parse_duration_seconds(dur_str)
                 if sub_dur is None:
                     sub_dur = parse_duration_seconds(s.get("duration"))
-                is_forced = bool(disp.get("forced", 0)) or "forced" in title.lower()
+                is_forced = bool(disp.get("forced", 0)) or subtitle_title_is_forced(title)
                 text_sub_info[idx] = {
                     "index": idx,
                     "codec": codec_name,
@@ -1051,6 +1087,7 @@ def remux_hdr10plus(
     selected_audio,
     include_subs,
     active_text_subs,
+    forced_sub_outputs,
     probe_ok,
     external_subs,
     keep_chapters,
@@ -1191,6 +1228,10 @@ def remux_hdr10plus(
                     f"-metadata:s:s:{out_sub_idx}",
                     f"language={lang}",
                 ]
+
+    if include_subs:
+        for out_idx in forced_sub_outputs:
+            mux_cmd += [f"-disposition:s:{out_idx}", "forced"]
 
     mux_cmd += [
         "-strict",
@@ -1519,6 +1560,24 @@ def process_single_file(
             "Use --subs-langs or --no-subs."
         )
     total_subs = len(active_text_subs) + len(external_subs)
+
+    # Identify forced / foreign-parts-only tracks: they are exempt from the
+    # truncation check above and get the forced disposition below so Jellyfin
+    # selects them automatically for foreign dialogue.
+    forced_sub_outputs = (
+        forced_subtitle_output_indices(active_text_subs, text_sub_info)
+        if include_subs and probe_ok
+        else []
+    )
+    for out_idx in forced_sub_outputs:
+        s_idx = active_text_subs[out_idx]
+        info = text_sub_info.get(s_idx, {})
+        title = info.get("title") or "forced"
+        lang = info.get("language") or "und"
+        print(
+            f"  Subtitles: marking track #{s_idx} ({lang}, \"{title}\") as "
+            "forced so players select it for foreign dialogue."
+        )
 
     # HDR10+ / Dolby Vision processing (opt-in): requires HEVC and DV metadata.
     requested = [
@@ -1851,6 +1910,7 @@ def process_single_file(
                 selected_audio,
                 include_subs,
                 active_text_subs,
+                forced_sub_outputs,
                 probe_ok,
                 external_subs,
                 preserve_source_chapters,
@@ -1910,6 +1970,9 @@ def process_single_file(
 
         for ext_idx, _ in enumerate(external_subs, start=1):
             ffmpeg_cmd.extend(["-map", f"{ext_idx}:0"])
+
+        for out_idx in forced_sub_outputs:
+            ffmpeg_cmd.extend([f"-disposition:s:{out_idx}", "forced"])
 
     # Write detected chapters, or strip/preserve source chapters as requested.
     if chapters_file is not None:
