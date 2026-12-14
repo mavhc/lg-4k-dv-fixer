@@ -29,6 +29,7 @@ video files, and low memory/disk use.
 | `chapters.py` | Opt-in chapter detection helper used by `mp4ify.py --detect-chapters`: cross-episode audio-fingerprint intro matching, subtitle-phrase recap, and black-frame end credits / mid-credits scenes. |
 | `check_mp4.py` | Integrity checker: container structure, HDR/DV metadata, decode errors, frozen frames, PTS discontinuities, and audio decode. |
 | `fix_subtitles.py` | Repairs `.srt` files: mojibake, smart quotes/typography, and UTF-8 BOM, with optional ASCII transliteration. |
+| `watch_jellyfin.py` | Polls Jellyfin and converts the next episode once the current one is marked played, reusing per-show options learned from shell history. Keeps only one episode ahead to save disk space. |
 | `avctl` | CLI and web remote for the LG TV and Onkyo receiver. |
 | `avcontrol/` | Backend for `avctl`: webOS SSAP, Onkyo eISCP, discovery, macros, and the web UI. |
 | `config.example.json` | Template for the remote-control settings; copy it to `config.json`. |
@@ -103,6 +104,131 @@ conversion; use `-k` when you want to keep it.
 ./fix_subtitles.py -r /path/to/subtitles        # apply fixes
 ./fix_subtitles.py --ascii -r /path/to/subtitles
 ```
+
+## Automatic next-episode conversion (Jellyfin)
+
+Converting a whole season up front can need more free space than the downloads
+volume has. `watch_jellyfin.py` keeps only one episode ahead: it polls
+Jellyfin, and when an episode is marked played it runs `mp4ify.py` for the next
+episode in the same source folder, reusing the options used last time for that
+show.
+
+### Setup
+
+1. Create an API key in Jellyfin: **Dashboard → API Keys → +**.
+2. Write a config, inferring the library path from your shell history:
+
+   ```bash
+   ./watch_jellyfin.py --init-config
+   ```
+
+3. Put the API key in `~/.config/mp4ify-watcher.json` (or export
+   `JELLYFIN_API_KEY`).
+4. Check the connection and see what was learned:
+
+   ```bash
+   ./watch_jellyfin.py --test-connection
+   ./watch_jellyfin.py --show-learned
+   ```
+
+5. Preview one poll, then run it once for real:
+
+   ```bash
+   ./watch_jellyfin.py --once --dry-run
+   ./watch_jellyfin.py --once
+   ```
+
+6. Install it as a systemd user service:
+
+   ```bash
+   ./watch_jellyfin.py --install-service
+   systemctl --user status mp4ify-watcher.service
+   journalctl --user -u mp4ify-watcher.service -f
+   ```
+
+   Use `--no-start` to write the unit without starting it, and
+   `--uninstall-service` to remove it again. `--watch` runs the loop in the
+   foreground for testing. The unit captures your current `PATH`, so
+   `dovi_tool` and `ffmpeg` are found; install it from the same Python
+   environment that runs `mp4ify.py`. A user service stops when you log out
+   unless you enable lingering:
+
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+### Configuration
+
+The config is plain JSON; `--init-config` writes the defaults below. Relative
+paths and `~` are expanded.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `jellyfin_url` | `http://localhost:8096` | Jellyfin server. |
+| `api_key` | empty | API key from the Jellyfin dashboard. `JELLYFIN_API_KEY` overrides it. |
+| `user_id` | empty | Watch one user; empty watches every enabled user. `JELLYFIN_USER_ID` overrides it. |
+| `base_path` | inferred | MP4 library passed to `mp4ify.py -b`. |
+| `poll_seconds` | `60` | How often to ask Jellyfin. |
+| `min_free_gb` | `10` | Wait rather than convert below this much free space. |
+| `retry_seconds` | `3600` | Backoff after a failed conversion. |
+| `deferred_seconds` | `1800` | Re-check interval when the next episode has not appeared or the source path is unresolved. |
+| `max_played_age_hours` | `72` | Ignore plays older than this, so a state reset or library rescan cannot convert a whole back catalogue. Set `0` to disable (useful with `--include-existing` for a deliberate catch-up). |
+| `allow_remove_previous` | `true` | Honour a learned `-r`, which deletes the previous episode's MP4. Set `false` to keep them. |
+| `history_files` | bash and zsh history | Where to learn per-show options. |
+| `reload_history_seconds` | `600` | Re-read history so options from new commands are picked up. Set `0` to learn only at startup. |
+| `state_file` | `~/.local/state/mp4ify-watcher/state.json` | Seen/converted/failed memory. |
+| `log_file` | `~/.local/state/mp4ify-watcher/watcher.log` | Rotating log (1 MB × 3). |
+| `mp4ify` | next to this script | Path to `mp4ify.py`. |
+
+### How it behaves
+
+- Triggers only when Jellyfin reports the episode as played. It does not
+  convert on playback progress.
+- Finds the next episode by `SxxExx` in the same source folder. If that season
+  has no later episode, it looks in a later season folder of the same show. If
+  the next episode has not appeared yet, it checks again after
+  `deferred_seconds` instead of giving up.
+- Skips anything that already has an MP4 in the library, so it is safe to run
+  alongside manual conversions.
+- The first run seeds the state with everything Jellyfin already considers
+  played and converts nothing. `--include-existing` processes those instead, so
+  you can catch up after installing it. Plays older than
+  `max_played_age_hours` are still skipped unless you set it to `0`.
+- When several episodes of one show were watched while the watcher was off, it
+  picks the highest one and converts only the next episode.
+- Disk space is checked before each run. If free space is below
+  `min_free_gb`, the episode stays pending and is retried on a later poll.
+- Failed conversions are retried after `retry_seconds`; successful ones are
+  remembered permanently.
+
+### Learning per-show options
+
+The most recent `mp4ify.py` command for a show supplies that show's options.
+The show is matched by the normalised series name (apostrophes and punctuation
+are ignored, so `The.Handmaids.Tale` matches `The Handmaid's Tale`).
+
+Only safe options are learned: `--no-subs`, `--all-subs`, `--subs-langs`,
+`--audio-track`, `--keep-chapters`, `--detect-chapters`,
+`--replace-chapters`, `--remove-hdr10plus`, `--dv-at-cuts`, `--dv-crop`,
+`--flat`, and `-r`. Interactive, destructive and preview flags (`-a`, `-d`,
+`-n`, `--skip-space-check`) are never learned: an unattended run must not
+prompt, delete a source, or skip its own checks. If a show has no history, it
+uses plain `mp4ify.py` defaults.
+
+History entries with relative `-i` paths do not say which directory the shell
+was in. The watcher resolves them against the media roots seen in other
+absolute history paths (for example `/media/tv29` and `/media`); if that fails,
+it falls back to the folder Jellyfin reports. Absolute `-i` paths are learned
+best.
+
+### Limitations
+
+- TV episodes only; films are not watched this way.
+- If neither history nor Jellyfin points at the source folder, the next source
+  cannot be located. The watcher logs this and leaves the episode pending
+  rather than guessing.
+- `-a` is ignored because it needs a terminal. The output keeps all audio
+  tracks, or the learned `--audio-track` if one was used.
 
 ## Remote control (LG TV + Onkyo NR646)
 
@@ -410,6 +536,10 @@ same repair through `repair_hvcc()`.
   automatically.
 - Always keep a backup of irreplaceable media. These scripts remux rather than
   re-encode, but container-level surgery is still surgery.
+- `watch_jellyfin.py` never learns `--delete-source`, so an unattended run
+  cannot remove an original. When a learned `-r` is honoured
+  (`allow_remove_previous`), it deletes the *previous episode's converted MP4*,
+  exactly as a manual `-r` run would.
 
 ## License
 
