@@ -467,12 +467,14 @@ detection finds nothing, the source chapters are kept rather than dropped.
 
 Four kinds of marker can be found:
 
-- **Intro / title sequence** — the first audio stream of the episode and its
-  same-season siblings are fingerprinted with ffmpeg's built-in Chromaprint
-  muxer (no `fpcalc`). A theme that repeats at a consistent position, in
-  several episodes, is the title sequence. Searching only the first twelve
-  minutes (and never more than half the runtime) avoids matching the shared
-  production logo at the end. Needs at least two sibling episodes in the
+- **Intro / title sequence** — the first audio stream of the episode and the
+  nearest same-season siblings are fingerprinted with ffmpeg's built-in
+  Chromaprint muxer (no `fpcalc`). A theme that repeats at a consistent
+  position, in several episodes, is the title sequence. Only the first twelve
+  minutes are decoded, and only the four closest siblings are compared, so a
+  24-episode season does not mean reading the whole season. Searching only the
+  opening window (and never more than half the runtime) avoids matching the
+  shared production logo at the end. Needs at least two sibling episodes in the
   source or destination folder; names must contain `SxxExx`.
 - **Recap** — a "previously on …" style phrase in the first few minutes of a
   subtitle track. Only text tracks are checked, and the result is clipped so it
@@ -490,10 +492,13 @@ that and continues, and detection errors never block a remux. A short decode of
 the credit boundary (4 fps) keeps the marker within about a second without
 decoding the whole tail at full rate.
 
-Detection shows progress bars for audio fingerprinting, intro matching and the
-credits scan when run in a terminal; they are suppressed automatically when
-output is redirected. At the end of a `mp4ify.py` run the total elapsed time is
-printed.
+Detection shows a single "Chapter audio" progress bar for all episode
+fingerprinting and a second for the credits scan when run in a terminal; they
+are suppressed automatically when output is redirected. Fingerprints are
+cached under `~/.cache/mp4ify/chapters` (or `$XDG_CACHE_HOME/mp4ify/chapters`),
+keyed by path, size and mtime, so later episodes from the same season are
+effectively instant. Set `MP4IFY_CHAPTER_CACHE=0` to disable the cache. At the
+end of a `mp4ify.py` run the total elapsed time is printed.
 
 ```bash
 ./mp4ify.py -b /path/to/library --detect-chapters -i Show.S01E01.mkv

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -371,6 +372,206 @@ class TestChapterPlan(unittest.TestCase):
                     ),
                     "replace",
                 )
+
+
+class TestFingerprintCache(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("chapters", "chapters.py")
+
+    def setUp(self) -> None:
+        self.module._FP_CACHE.clear()
+
+    def make_file(self, root: Path, name: str = "ep.mkv") -> Path:
+        source = root / name
+        source.write_bytes(b"not really a video")
+        return source
+
+    def test_fingerprint_reads_only_opening_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_file(Path(tmp))
+            captured: dict[str, list[str]] = {}
+
+            def fake_run(cmd):
+                captured["cmd"] = cmd
+                return b"\x00\x00\x00\x00" * 16
+
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"MP4IFY_CHAPTER_CACHE": "0"}):
+                with mock.patch.object(self.module, "_run", side_effect=fake_run):
+                    self.module.fingerprint_audio(source)
+
+            cmd = captured["cmd"]
+            index = cmd.index("-t")
+            self.assertEqual(
+                float(cmd[index + 1]),
+                self.module.INTRO_FINGERPRINT_WINDOW,
+            )
+            self.assertEqual(
+                self.module.INTRO_FINGERPRINT_WINDOW,
+                self.module.INTRO_SEARCH_LIMIT,
+            )
+
+    def test_disk_cache_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.make_file(root)
+            cache = root / "cache"
+            values = np.arange(64, dtype=np.uint32)
+
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache)}):
+                self.module._store_fingerprints(source, values)
+                self.module._FP_CACHE.clear()
+                loaded = self.module._load_cached_fingerprints(source)
+
+            self.assertIsNotNone(loaded)
+            np.testing.assert_array_equal(loaded, values)
+            files = list((cache / "mp4ify" / "chapters").glob("*.npy"))
+            self.assertEqual(len(files), 1)
+
+    def test_empty_fingerprints_are_not_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.make_file(root)
+            cache = root / "cache"
+
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache)}):
+                self.module._store_fingerprints(
+                    source, np.zeros(0, dtype=np.uint32)
+                )
+
+            self.assertFalse((cache / "mp4ify" / "chapters").exists())
+
+    def test_cache_key_changes_with_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_file(Path(tmp))
+            before = self.module._fingerprint_cache_key(source)
+            source.write_bytes(b"a different, longer body")
+            after = self.module._fingerprint_cache_key(source)
+        self.assertIsNotNone(before)
+        self.assertIsNotNone(after)
+        self.assertNotEqual(before, after)
+
+    def test_cache_can_be_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.make_file(root)
+            cache = root / "cache"
+            values = np.arange(64, dtype=np.uint32)
+
+            from unittest import mock
+
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": str(cache), "MP4IFY_CHAPTER_CACHE": "0"},
+            ):
+                self.module._store_fingerprints(source, values)
+                self.module._FP_CACHE.clear()
+                self.assertIsNone(self.module._load_cached_fingerprints(source))
+            self.assertFalse((cache / "mp4ify" / "chapters").exists())
+
+    def test_rate_uses_the_truncated_window(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.module, "_audio_duration", return_value=3600.0
+        ):
+            rate = self.module._fingerprint_rate("episode.mkv", 8 * 720)
+        self.assertAlmostEqual(rate, 8.0, places=3)
+
+
+class TestDetectIntroProgress(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("chapters", "chapters.py")
+
+    def test_one_shared_bar_for_the_season(self) -> None:
+        from unittest import mock
+
+        class FakeBar:
+            instances: list = []
+
+            def __init__(self, *args, **kwargs):
+                self.total = kwargs.get("total")
+                self.n = 0
+                self.closed = False
+                FakeBar.instances.append(self)
+
+            def refresh(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [root / f"Show.S01E0{i}.mkv" for i in range(1, 4)]
+            for item in files:
+                item.write_bytes(b"x")
+            FakeBar.instances = []
+            with mock.patch.object(self.module, "tqdm", FakeBar):
+                with mock.patch.object(
+                    self.module, "_load_cached_fingerprints", return_value=None
+                ):
+                    with mock.patch.object(
+                        self.module,
+                        "fingerprint_audio",
+                        side_effect=lambda *a, **k: np.zeros(32, dtype=np.uint32),
+                    ):
+                        with mock.patch.object(
+                            self.module, "_fingerprint_window", return_value=720.0
+                        ):
+                            with mock.patch.object(
+                                self.module, "_fingerprint_rate", return_value=8.0
+                            ):
+                                self.module.detect_intro(
+                                    files[0], files[1:], 3000.0, progress=True
+                                )
+
+        self.assertEqual(len(FakeBar.instances), 1)
+        self.assertEqual(FakeBar.instances[0].total, 2160)
+        self.assertTrue(FakeBar.instances[0].closed)
+
+
+class TestNearestSiblings(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("chapters", "chapters.py")
+
+    def test_prefers_nearest_episodes(self) -> None:
+        current = Path("/shows/Show.S01E10.mkv")
+        siblings = [
+            Path(f"/shows/Show.S01E{number:02d}.mkv")
+            for number in (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)
+        ]
+        selected = self.module._nearest_siblings(current, siblings, limit=3)
+        self.assertEqual(
+            [path.name for path in selected],
+            [
+                "Show.S01E09.mkv",
+                "Show.S01E11.mkv",
+                "Show.S01E08.mkv",
+            ],
+        )
+
+    def test_falls_back_to_the_first_episodes(self) -> None:
+        current = Path("/shows/Special.mkv")
+        siblings = [Path(f"/shows/extra{number}.mkv") for number in range(8)]
+        selected = self.module._nearest_siblings(current, siblings, limit=3)
+        self.assertEqual(selected, siblings[:3])
+
+    def test_returns_everything_below_the_limit(self) -> None:
+        current = Path("/shows/Show.S01E01.mkv")
+        siblings = [Path("/shows/Show.S01E02.mkv")]
+        self.assertEqual(
+            self.module._nearest_siblings(current, siblings, limit=6),
+            siblings,
+        )
 
 
 if __name__ == "__main__":

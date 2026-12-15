@@ -4,10 +4,11 @@
 Detection is heuristic and deliberately opt-in.  It uses only tools that are
 already required by the project (ffmpeg/ffprobe) plus numpy:
 
-* Intro / title sequence - Chromaprint audio fingerprints of sibling episodes
-  from the same season.  A theme that repeats at a fixed position in the
-  current episode is the title sequence.  This is the same idea Plex and
-  Jellyfin use, and it needs no OCR.
+* Intro / title sequence - Chromaprint audio fingerprints of the nearest
+  sibling episodes from the same season.  A theme that repeats at a fixed
+  position in the current episode is the title sequence.  This is the same
+  idea Plex and Jellyfin use, and it needs no OCR.  Only the opening window is
+  decoded, and fingerprints are cached between runs.
 * Recap - a "previously on ..." phrase in the first two minutes of the
   subtitle track, when one is available.
 * End credits - a long, mostly-black tail that runs to the end of the file.
@@ -22,7 +23,9 @@ dicts (``start``, ``end``, ``title`` in seconds) ready for
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -46,6 +49,14 @@ FINGERPRINT_FALLBACK_RATE = 8.0
 # first twelve minutes (and never more than half the runtime) avoids matching
 # the shared production logo that sits at the end of every episode.
 INTRO_SEARCH_LIMIT = 720.0
+# Fingerprints are only needed for that same opening window.  Decoding the full
+# audio track of every sibling is the slow part of detection, and the tail can
+# never contribute a match, so stop reading after this many seconds.
+INTRO_FINGERPRINT_WINDOW = INTRO_SEARCH_LIMIT
+# Comparing against every episode of a 24-episode season is unnecessary and
+# makes the first run read tens of gigabytes.  The nearest few episodes give
+# plenty of consensus support.
+MAX_INTRO_SIBLINGS = 4
 INTRO_PAD = 3.0          # seconds added either side of the audio match
 INTRO_MIN_SECONDS = 4.0
 
@@ -76,8 +87,15 @@ MID_CREDITS_LUMA = 0.16
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".mov", ".avi", ".ts", ".webm"}
 
 _POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-_FP_CACHE: dict[tuple[str, float, int], np.ndarray] = {}
+# Keyed by the same content hash used for the on-disk cache.
+_FP_CACHE: dict[str, np.ndarray] = {}
 _DURATION_CACHE: dict[str, float] = {}
+_AUDIO_DURATION_CACHE: dict[str, float | None] = {}
+
+# Fingerprints are tiny (~23 KB for a twelve-minute window) and expensive to
+# recompute (~1 minute per 4K episode), so keep them between runs.  Bump the
+# version whenever the extraction command or window changes.
+FINGERPRINT_CACHE_VERSION = "1"
 
 _CHAPTER_PRIORITY = {
     "Recap": 5,
@@ -117,12 +135,21 @@ _PROGRESS_PREFIXES = (
 )
 
 
-def _run_progress(cmd: list[str], total: float | None, desc: str) -> bytes:
+def _run_progress(
+    cmd: list[str],
+    total: float | None,
+    desc: str,
+    bar=None,
+    offset: float = 0.0,
+) -> bytes:
     """Run an ffmpeg command that writes ``-progress pipe:2``, showing a bar.
 
     ``stdout`` carries the real payload (fingerprints or raw video), so it is
     drained by a thread while the progress lines on stderr are parsed.  Any
     non-progress stderr line is kept and reported if the command fails.
+
+    When ``bar`` is supplied the caller owns it and ``offset`` shifts this
+    file's position inside a larger, shared bar.
     """
     proc = subprocess.Popen(
         cmd,
@@ -139,33 +166,40 @@ def _run_progress(cmd: list[str], total: float | None, desc: str) -> bytes:
     reader = threading.Thread(target=drain_stdout, daemon=True)
     reader.start()
 
-    bar_total = int(total) if total and total > 0 else None
-    bar = tqdm(
-        total=bar_total,
-        desc=desc,
-        unit="s",
-        leave=False,
-        dynamic_ncols=True,
-        mininterval=0.3,
-    )
+    owns_bar = bar is None
+    if owns_bar:
+        bar_total = int(total) if total and total > 0 else None
+        bar = tqdm(
+            total=bar_total,
+            desc=desc,
+            unit="s",
+            leave=False,
+            dynamic_ncols=True,
+            mininterval=0.3,
+        )
     try:
         for raw_line in proc.stderr:
             line = raw_line.decode("utf-8", "replace").strip()
             if line.startswith("out_time_us="):
                 value = line.split("=", 1)[1]
                 if value.isdigit():
-                    seconds = int(value) / 1_000_000
+                    seconds = offset + int(value) / 1_000_000
                     bar.n = min(bar.total, seconds) if bar.total else seconds
                     bar.refresh()
             elif line == "progress=end":
                 if bar.total:
-                    bar.n = bar.total
+                    bar.n = min(bar.total, offset + (total or 0))
                     bar.refresh()
-            elif line and not line.startswith(_PROGRESS_PREFIXES) and not line.startswith("stream_"):
+            elif (
+                line
+                and not line.startswith(_PROGRESS_PREFIXES)
+                and not line.startswith("stream_")
+            ):
                 errors.append(line)
     finally:
         reader.join()
-        bar.close()
+        if owns_bar:
+            bar.close()
 
     returncode = proc.wait()
     if returncode != 0:
@@ -189,22 +223,30 @@ def _media_duration(path: str | Path) -> float:
 
 
 def _audio_duration(path: str | Path) -> float | None:
+    key = str(path)
+    if key in _AUDIO_DURATION_CACHE:
+        return _AUDIO_DURATION_CACHE[key]
     try:
         out = _run([
             "ffprobe", "-v", "error",
             "-select_streams", "a:0",
             "-show_entries", "stream=duration",
-            "-of", "default=nw=1:nk=1", str(path),
+            "-of", "default=nw=1:nk=1", key,
         ])
     except RuntimeError:
+        _AUDIO_DURATION_CACHE[key] = None
         return None
     text = out.decode().strip()
     if not text or text == "N/A":
+        _AUDIO_DURATION_CACHE[key] = None
         return None
     try:
-        return float(text)
+        duration = float(text)
     except ValueError:
+        _AUDIO_DURATION_CACHE[key] = None
         return None
+    _AUDIO_DURATION_CACHE[key] = duration
+    return duration
 
 
 # ---------------------------------------------------------------------------
@@ -216,38 +258,131 @@ def _with_progress(cmd: list[str]) -> list[str]:
     return cmd[:1] + ["-nostats", "-progress", "pipe:2"] + cmd[1:]
 
 
-def fingerprint_audio(path: str | Path, progress: bool = False) -> np.ndarray:
-    """Return the Chromaprint fingerprints of the first audio stream."""
-    key = str(path)
+def _fingerprint_window(path: str | Path) -> float:
+    """Seconds of audio that fingerprinting actually reads."""
+    audio = _audio_duration(path) or _media_duration(path)
+    if not audio or audio <= 0:
+        return INTRO_FINGERPRINT_WINDOW
+    return min(audio, INTRO_FINGERPRINT_WINDOW)
+
+
+def _fingerprint_cache_enabled() -> bool:
+    value = os.environ.get("MP4IFY_CHAPTER_CACHE", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _fingerprint_cache_dir() -> Path:
+    root = os.environ.get("XDG_CACHE_HOME")
+    base = Path(root) if root else Path.home() / ".cache"
+    return base / "mp4ify" / "chapters"
+
+
+def _fingerprint_cache_key(path: str | Path) -> str | None:
     try:
         stat = Path(path).stat()
-        cache_key = (key, stat.st_mtime, stat.st_size)
     except OSError:
-        cache_key = (key, 0.0, 0)
-    if cache_key in _FP_CACHE:
-        return _FP_CACHE[cache_key]
+        return None
+    payload = "\0".join((
+        FINGERPRINT_CACHE_VERSION,
+        str(Path(path).resolve()),
+        str(stat.st_mtime_ns),
+        str(stat.st_size),
+        str(INTRO_FINGERPRINT_WINDOW),
+    ))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
+
+def _load_cached_fingerprints(path: str | Path) -> np.ndarray | None:
+    """Return fingerprints from memory or the on-disk cache, if usable."""
+    key = _fingerprint_cache_key(path)
+    if key is None:
+        return None
+    cached = _FP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not _fingerprint_cache_enabled():
+        return None
+    target = _fingerprint_cache_dir() / f"{key}.npy"
+    try:
+        values = np.load(target, allow_pickle=False)
+    except (OSError, ValueError, EOFError):
+        return None
+    if (
+        values.ndim != 1
+        or values.dtype != np.uint32
+        or values.size < 16
+    ):
+        return None
+    values = values.copy()
+    _FP_CACHE[key] = values
+    return values
+
+
+def _store_fingerprints(path: str | Path, values: np.ndarray) -> None:
+    key = _fingerprint_cache_key(path)
+    if key is None:
+        return
+    _FP_CACHE[key] = values
+    # An empty result usually means the decode failed; do not persist it and
+    # risk poisoning later runs.
+    if values.size == 0 or not _fingerprint_cache_enabled():
+        return
+    target = _fingerprint_cache_dir() / f"{key}.npy"
+    temporary = target.with_name(f"{key}.{os.getpid()}.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(temporary, "wb") as handle:
+            np.save(handle, values, allow_pickle=False)
+        os.replace(temporary, target)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def fingerprint_audio(
+    path: str | Path,
+    progress: bool = False,
+    bar=None,
+    offset: float = 0.0,
+) -> np.ndarray:
+    """Return the Chromaprint fingerprints of the first audio stream.
+
+    Only the opening ``INTRO_FINGERPRINT_WINDOW`` seconds are decoded: the
+    title sequence cannot appear later, and reading the rest of a 4K episode
+    costs most of the detection time.  Results are cached in memory and under
+    ``~/.cache/mp4ify/chapters`` so the other episodes of a season are free on
+    later runs.
+    """
+    cached = _load_cached_fingerprints(path)
+    if cached is not None:
+        return cached
+
+    key = str(path)
     cmd = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
         "-i", key,
         "-map", "0:a:0",
         "-ac", "2",
+        "-t", str(INTRO_FINGERPRINT_WINDOW),
         "-f", "chromaprint", "-fp_format", "raw", "-",
     ]
     try:
         if progress and tqdm is not None:
-            total = _audio_duration(key) or _media_duration(key)
             raw = _run_progress(
                 _with_progress(cmd),
-                total,
+                _fingerprint_window(key),
                 f"Audio {Path(key).stem[:32]}",
+                bar=bar,
+                offset=offset,
             )
         else:
             raw = _run(cmd)
     except RuntimeError:
         raw = b""
     fingerprints = np.frombuffer(raw, dtype="<u4").copy()
-    _FP_CACHE[cache_key] = fingerprints
+    _store_fingerprints(path, fingerprints)
     return fingerprints
 
 
@@ -256,7 +391,7 @@ def _fingerprint_rate(path: str | Path, count: int) -> float:
         return FINGERPRINT_FALLBACK_RATE
     audio = _audio_duration(path)
     if audio and audio > 1:
-        rate = count / audio
+        rate = count / min(audio, INTRO_FINGERPRINT_WINDOW)
         # Sanity-check against the known Chromaprint cadence.
         if 4.0 <= rate <= 16.0:
             return rate
@@ -455,6 +590,38 @@ def consensus_intro(
     return (round(start, 3), round(end, 3))
 
 
+_EPISODE_PATTERN = re.compile(r"S(\d{1,2})E(\d{1,3})", re.IGNORECASE)
+
+
+def _episode_number(path: str | Path) -> int | None:
+    match = _EPISODE_PATTERN.search(Path(path).name)
+    if not match:
+        return None
+    return int(match.group(2))
+
+
+def _nearest_siblings(
+    current: str | Path,
+    siblings: list[str | Path],
+    limit: int = MAX_INTRO_SIBLINGS,
+) -> list[str | Path]:
+    """Pick the episodes closest to ``current``; intros rarely vary."""
+    if limit <= 0 or len(siblings) <= limit:
+        return list(siblings)
+    current_episode = _episode_number(current)
+    if current_episode is None:
+        return list(siblings)[:limit]
+
+    def sort_key(indexed: tuple[int, str | Path]):
+        index, item = indexed
+        episode = _episode_number(item)
+        if episode is None:
+            return (1, index, index)
+        return (0, abs(episode - current_episode), index)
+
+    return [item for _, item in sorted(enumerate(siblings), key=sort_key)[:limit]]
+
+
 def detect_intro(
     current: str | Path,
     siblings: list[str | Path],
@@ -463,25 +630,62 @@ def detect_intro(
 ) -> tuple[float, float] | None:
     if not siblings:
         return None
-    current_fp = fingerprint_audio(current, progress=progress)
-    if len(current_fp) < 16:
+
+    selected = _nearest_siblings(current, siblings)
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for item in [current, *selected]:
+        resolved = Path(item).resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        files.append(resolved)
+
+    # One shared bar for the whole season.  Files already in the cache do no
+    # work, so only count the ones that actually need decoding.
+    bar = None
+    pending: set[Path] = set()
+    if progress and tqdm is not None:
+        pending = {
+            item for item in files
+            if _load_cached_fingerprints(item) is None
+        }
+        if pending:
+            total = sum(_fingerprint_window(item) for item in pending)
+            bar = tqdm(
+                total=int(total) if total > 0 else None,
+                desc=f"Chapter audio ({len(pending)} ep)",
+                unit="s",
+                leave=False,
+                dynamic_ncols=True,
+            )
+
+    fingerprints: dict[Path, np.ndarray] = {}
+    offset = 0.0
+    try:
+        for item in files:
+            is_pending = item in pending
+            fingerprints[item] = fingerprint_audio(
+                item,
+                progress=bar is not None and is_pending,
+                bar=bar,
+                offset=offset,
+            )
+            if is_pending:
+                offset += _fingerprint_window(item)
+    finally:
+        if bar is not None:
+            bar.close()
+
+    current_fp = fingerprints.get(Path(current).resolve())
+    if current_fp is None or len(current_fp) < 16:
         return None
     rate = _fingerprint_rate(current, len(current_fp))
 
-    iterator = siblings
-    if progress and tqdm is not None:
-        iterator = tqdm(
-            siblings,
-            desc="Matching intro audio",
-            unit="ep",
-            leave=False,
-            dynamic_ncols=True,
-        )
-
     runs_per_sibling = []
-    for sibling in iterator:
-        sibling_fp = fingerprint_audio(sibling, progress=progress)
-        if len(sibling_fp) < 16:
+    for sibling in selected:
+        sibling_fp = fingerprints.get(Path(sibling).resolve())
+        if sibling_fp is None or len(sibling_fp) < 16:
             continue
         runs_per_sibling.append(shared_runs(current_fp, sibling_fp, rate))
     return consensus_intro(runs_per_sibling, duration)
@@ -745,6 +949,9 @@ def extract_subtitle_cues(
                 "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-i", str(path),
                 "-map", f"0:{stream_index}",
+                # The recap scan only looks at the opening minutes; there is
+                # no reason to convert the whole subtitle track.
+                "-t", str(RECAP_WINDOW),
                 "-c:s", "srt", "-f", "srt", str(target),
             ])
         except RuntimeError:
