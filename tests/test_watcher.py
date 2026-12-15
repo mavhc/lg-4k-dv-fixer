@@ -83,6 +83,159 @@ class TestNames(unittest.TestCase):
         self.assertEqual(self.module.item_last_played({}), "")
 
 
+class TestHdrDetection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("watch_jellyfin", "watch_jellyfin.py")
+
+    @staticmethod
+    def video(**overrides) -> dict:
+        stream = {
+            "Type": "Video",
+            "Codec": "hevc",
+            "ColorTransfer": "bt709",
+            "ColorPrimaries": "bt709",
+            "BitDepth": 8,
+            "VideoRange": "SDR",
+            "VideoRangeType": "SDR",
+        }
+        stream.update(overrides)
+        return stream
+
+    def test_sdr_is_not_hdr(self) -> None:
+        item = {"MediaStreams": [self.video()]}
+        self.assertFalse(self.module.item_is_hdr(item))
+
+    def test_hdr10_transfer_is_hdr(self) -> None:
+        item = {
+            "MediaStreams": [
+                self.video(
+                    ColorTransfer="smpte2084",
+                    ColorPrimaries="bt2020",
+                    BitDepth=10,
+                    VideoRange="HDR",
+                    VideoRangeType="HDR10",
+                )
+            ]
+        }
+        self.assertTrue(self.module.item_is_hdr(item))
+
+    def test_dolby_vision_range_is_hdr(self) -> None:
+        item = {
+            "MediaStreams": [
+                self.video(
+                    VideoRange="HDR",
+                    VideoRangeType="DOVIWithHDR10Plus",
+                )
+            ]
+        }
+        self.assertTrue(self.module.item_is_hdr(item))
+
+    def test_hlg_transfer_is_hdr(self) -> None:
+        item = {
+            "MediaStreams": [
+                self.video(
+                    ColorTransfer="arib-std-b67",
+                    ColorPrimaries="bt2020",
+                    BitDepth=10,
+                )
+            ]
+        }
+        self.assertTrue(self.module.item_is_hdr(item))
+
+    def test_missing_streams_is_unknown(self) -> None:
+        self.assertIsNone(self.module.item_is_hdr({}))
+        self.assertIsNone(
+            self.module.item_is_hdr({"MediaStreams": [{"Type": "Audio"}]})
+        )
+
+    def test_cover_art_does_not_hide_the_real_video(self) -> None:
+        item = {
+            "MediaStreams": [
+                self.video(Codec="mjpeg"),
+                self.video(
+                    ColorTransfer="smpte2084",
+                    ColorPrimaries="bt2020",
+                    BitDepth=10,
+                    VideoRange="HDR",
+                    VideoRangeType="HDR10",
+                ),
+            ]
+        }
+        self.assertTrue(self.module.item_is_hdr(item))
+
+
+class TestCandidateSkip(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("watch_jellyfin", "watch_jellyfin.py")
+
+    def candidate(self, is_hdr=None, show_key="scrubs", series="Scrubs"):
+        return self.module.Candidate(
+            show_key=show_key,
+            series_name=series,
+            season=2,
+            episode=3,
+            item_ids=["id-1"],
+            stable_keys=[f"{show_key}|2|3"],
+            played_path="/downloads/Scrubs.S02E03.mkv",
+            date_played="",
+            is_hdr=is_hdr,
+        )
+
+    def test_ignore_shows_matches_normalised_name(self) -> None:
+        config = {"ignore_shows": ["The Handmaid's Tale"]}
+        candidate = self.candidate(
+            show_key="the handmaids tale",
+            series="The Handmaid's Tale",
+        )
+        self.assertEqual(
+            self.module.candidate_skip_reason(config, candidate),
+            "ignore_shows",
+        )
+
+    def test_ignore_shows_is_a_single_string_too(self) -> None:
+        config = {"ignore_shows": "Scrubs"}
+        self.assertEqual(
+            self.module.candidate_skip_reason(config, self.candidate()),
+            "ignore_shows",
+        )
+
+    def test_skip_non_hdr_only_when_known_sdr(self) -> None:
+        config = {"skip_non_hdr": True}
+        self.assertEqual(
+            self.module.candidate_skip_reason(
+                config, self.candidate(is_hdr=False)
+            ),
+            "skip_non_hdr",
+        )
+        self.assertIsNone(
+            self.module.candidate_skip_reason(
+                config, self.candidate(is_hdr=True)
+            )
+        )
+        self.assertIsNone(
+            self.module.candidate_skip_reason(
+                config, self.candidate(is_hdr=None)
+            )
+        )
+
+    def test_skip_non_hdr_can_be_disabled(self) -> None:
+        config = {"skip_non_hdr": False}
+        self.assertIsNone(
+            self.module.candidate_skip_reason(
+                config, self.candidate(is_hdr=False)
+            )
+        )
+
+    def test_ignore_shows_wins_over_hdr_setting(self) -> None:
+        config = {"ignore_shows": ["Scrubs"], "skip_non_hdr": False}
+        self.assertEqual(
+            self.module.candidate_skip_reason(config, self.candidate(is_hdr=True)),
+            "ignore_shows",
+        )
+
+
 class TestHistoryParsing(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -347,6 +500,50 @@ class TestWatcherFlow(unittest.TestCase):
         self.assertIn("-i", command)
         self.assertTrue(watcher.state.is_seen("ep1"))
         self.assertIn(converted[0], watcher.state.data["converted"])
+
+    def test_skips_sdr_show_before_source_lookup(self) -> None:
+        item = self.item("ep1", 1, "2026-01-01")
+        item["Path"] = "/downloads/Show.S01E01.mkv"  # not visible on the host
+        item["MediaStreams"] = [
+            {
+                "Type": "Video",
+                "Codec": "h264",
+                "ColorTransfer": "bt709",
+                "ColorPrimaries": "bt709",
+                "BitDepth": 8,
+                "VideoRange": "SDR",
+                "VideoRangeType": "SDR",
+            }
+        ]
+        watcher = self.make_watcher([item])
+        converted = watcher.poll()
+        self.assertEqual(converted, [])
+        self.assertEqual(watcher.commands, [])
+
+    def test_converts_hdr_show_even_with_skip_non_hdr(self) -> None:
+        item = self.item("ep1", 1, "2026-01-01")
+        item["MediaStreams"] = [
+            {
+                "Type": "Video",
+                "Codec": "hevc",
+                "ColorTransfer": "smpte2084",
+                "ColorPrimaries": "bt2020",
+                "BitDepth": 10,
+                "VideoRange": "HDR",
+                "VideoRangeType": "HDR10",
+            }
+        ]
+        watcher = self.make_watcher([item])
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+        self.assertTrue(converted[0].endswith("Show.S01E02.mkv"))
+
+    def test_ignore_shows_skips_conversion(self) -> None:
+        watcher = self.make_watcher([self.item("ep1", 1, "2026-01-01")])
+        watcher.config["ignore_shows"] = ["Show"]
+        converted = watcher.poll()
+        self.assertEqual(converted, [])
+        self.assertEqual(watcher.commands, [])
 
     def test_uses_highest_played_episode_when_catching_up(self) -> None:
         profile = self.module.ShowProfile(

@@ -67,6 +67,11 @@ VIDEO_EXTENSIONS = {
     ".webm",
 }
 
+# Jellyfin exposes HDR information on the video stream.  These are the
+# transfer functions used by HDR10/HLG, plus the primaries used by UHD HDR.
+HDR_COLOR_TRANSFERS = {"smpte2084", "arib-std-b67", "smpte428"}
+HDR_COLOR_PRIMARIES = {"bt2020"}
+
 # Flags that may be learned from history and passed straight through to
 # mp4ify.py.  Interactive, destructive and preview-only flags are deliberately
 # excluded: unattended conversion must never prompt, delete a source or skip
@@ -622,7 +627,7 @@ class JellyfinClient:
                 "Recursive": "true",
                 "IncludeItemTypes": "Episode",
                 "Filters": "IsPlayed",
-                "Fields": "Path",
+                "Fields": "Path,MediaStreams",
                 "EnableUserData": "true",
                 "SortBy": "DatePlayed",
                 "SortOrder": "Descending",
@@ -660,6 +665,47 @@ def item_last_played(item: dict) -> str:
     """Return Jellyfin's per-user played timestamp as an ISO string."""
     user_data = item.get("UserData") or {}
     return str(user_data.get("LastPlayedDate") or "")
+
+
+def item_is_hdr(item: dict) -> bool | None:
+    """Best-effort HDR/Dolby Vision flag from Jellyfin's media streams.
+
+    ``None`` means Jellyfin did not return enough information; callers should
+    treat that as unknown rather than SDR, so a metadata hiccup never skips an
+    HDR episode.
+    """
+    streams = item.get("MediaStreams") or []
+    videos = [
+        stream
+        for stream in streams
+        if str(stream.get("Type") or "").lower() == "video"
+        and str(stream.get("Codec") or "").lower()
+        not in {"mjpeg", "png", "bmp", "gif"}
+    ]
+    if not videos:
+        return None
+
+    for video in videos:
+        video_range = str(video.get("VideoRange") or "").upper()
+        range_type = str(video.get("VideoRangeType") or "").upper()
+        transfer = str(video.get("ColorTransfer") or "").lower()
+        primaries = str(video.get("ColorPrimaries") or "").lower()
+        depth = video.get("BitDepth")
+        if (
+            video_range == "HDR"
+            or "HDR" in range_type
+            or "DOVI" in range_type
+            or "DOLBY" in range_type
+            or transfer in HDR_COLOR_TRANSFERS
+        ):
+            return True
+        if (
+            primaries in HDR_COLOR_PRIMARIES
+            and isinstance(depth, int)
+            and depth >= 10
+        ):
+            return True
+    return False
 
 
 def dedupe_items(items: list[dict]) -> list[dict]:
@@ -805,6 +851,32 @@ class Candidate:
     stable_keys: list[str]
     played_path: str | None
     date_played: str
+    is_hdr: bool | None = None
+
+
+def ignored_show_keys(config: dict) -> set[str]:
+    """Normalise the ``ignore_shows`` config list."""
+    value = config.get("ignore_shows") or []
+    if isinstance(value, str):
+        value = [value]
+    keys = set()
+    for item in value:
+        key = normalize_show_name(str(item))
+        if key:
+            keys.add(key)
+    return keys
+
+
+def candidate_skip_reason(config: dict, candidate: Candidate) -> str | None:
+    """Return why a played episode should not start a conversion."""
+    ignored = ignored_show_keys(config)
+    if candidate.show_key in ignored:
+        return "ignore_shows"
+    if normalize_show_name(candidate.series_name) in ignored:
+        return "ignore_shows"
+    if config.get("skip_non_hdr", True) and candidate.is_hdr is False:
+        return "skip_non_hdr"
+    return None
 
 
 class Watcher:
@@ -823,6 +895,7 @@ class Watcher:
         self.alias_index = alias_index
         self._last_space_warning = 0.0
         self._last_profile_reload = utc_now()
+        self._skip_notified: set[str] = set()
 
     # -- Jellyfin ---------------------------------------------------------
 
@@ -892,6 +965,7 @@ class Watcher:
                     stable_keys=[stable],
                     played_path=item.get("Path"),
                     date_played=item_last_played(item),
+                    is_hdr=item_is_hdr(item),
                 )
             else:
                 candidate.item_ids.append(item_id)
@@ -902,6 +976,7 @@ class Watcher:
                     candidate.played_path = item.get("Path")
                     candidate.date_played = item_last_played(item)
                     candidate.series_name = series
+                    candidate.is_hdr = item_is_hdr(item)
         return list(groups.values())
 
     def mark_candidate_seen(self, candidate: Candidate, now: float) -> None:
@@ -1062,6 +1137,25 @@ class Watcher:
         reference = datetime.now(timezone.utc)
 
         for candidate in self.candidates(items):
+            reason = candidate_skip_reason(self.config, candidate)
+            if reason:
+                notice = f"{reason}:{candidate.show_key}"
+                if notice not in self._skip_notified:
+                    if reason == "ignore_shows":
+                        LOGGER.info(
+                            "Skipping %s: listed in ignore_shows.",
+                            candidate.series_name,
+                        )
+                    else:
+                        LOGGER.info(
+                            "Skipping %s S%02dE%02d: source is SDR "
+                            "(skip_non_hdr).",
+                            candidate.series_name,
+                            candidate.season,
+                            candidate.episode,
+                        )
+                    self._skip_notified.add(notice)
+                continue
             if max_age_hours > 0:
                 played_at = parse_jellyfin_timestamp(candidate.date_played)
                 if played_at is not None:
@@ -1267,6 +1361,8 @@ def default_config() -> dict:
         "deferred_seconds": 1800,
         "max_played_age_hours": 72,
         "allow_remove_previous": True,
+        "skip_non_hdr": True,
+        "ignore_shows": [],
         "history_files": ["~/.bash_history", "~/.zsh_history"],
         "reload_history_seconds": 600,
         "state_file": str(DEFAULT_STATE_PATH),

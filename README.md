@@ -174,6 +174,8 @@ paths and `~` are expanded.
 | `deferred_seconds` | `1800` | Re-check interval when the next episode has not appeared or the source path is unresolved. |
 | `max_played_age_hours` | `72` | Ignore plays older than this, so a state reset or library rescan cannot convert a whole back catalogue. Set `0` to disable (useful with `--include-existing` for a deliberate catch-up). |
 | `allow_remove_previous` | `true` | Honour a learned `-r`, which deletes the previous episode's MP4. Set `false` to keep them. |
+| `skip_non_hdr` | `true` | Skip shows that Jellyfin reports as SDR. This tool exists for HDR/DV remuxes; unknown video metadata is not skipped. |
+| `ignore_shows` | `[]` | Series names to skip unconditionally (matched like history names, so punctuation and apostrophes do not matter). |
 | `history_files` | bash and zsh history | Where to learn per-show options. |
 | `reload_history_seconds` | `600` | Re-read history so options from new commands are picked up. Set `0` to learn only at startup. |
 | `state_file` | `~/.local/state/mp4ify-watcher/state.json` | Seen/converted/failed memory. |
@@ -198,6 +200,10 @@ paths and `~` are expanded.
   picks the highest one and converts only the next episode.
 - Disk space is checked before each run. If free space is below
   `min_free_gb`, the episode stays pending and is retried on a later poll.
+- SDR episodes are skipped before the source folder is looked up, using
+  Jellyfin's video range/colour metadata. HDR10, HLG and Dolby Vision are
+  converted; if Jellyfin returns no video metadata the episode is treated as
+  unknown and is not skipped. `ignore_shows` takes precedence over this.
 - Failed conversions are retried after `retry_seconds`; successful ones are
   remembered permanently.
 
