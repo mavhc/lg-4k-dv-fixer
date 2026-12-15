@@ -160,7 +160,14 @@ show.
 ### Configuration
 
 The config is plain JSON; `--init-config` writes the defaults below. Relative
-paths and `~` are expanded.
+paths and `~` are expanded. The service reads the file once at startup, so
+restart it after editing:
+
+```bash
+systemctl --user restart mp4ify-watcher.service
+```
+
+Only shell history is re-read automatically (every `reload_history_seconds`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
