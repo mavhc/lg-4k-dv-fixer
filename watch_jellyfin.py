@@ -72,6 +72,10 @@ VIDEO_EXTENSIONS = {
 HDR_COLOR_TRANSFERS = {"smpte2084", "arib-std-b67", "smpte428"}
 HDR_COLOR_PRIMARIES = {"bt2020"}
 
+# Config keys that are only read at startup.  Everything else can be applied
+# to a running watcher when the config file changes on disk.
+RESTART_ONLY_CONFIG_KEYS = ("state_file", "log_file")
+
 # Flags that may be learned from history and passed straight through to
 # mp4ify.py.  Interactive, destructive and preview-only flags are deliberately
 # excluded: unattended conversion must never prompt, delete a source or skip
@@ -133,6 +137,19 @@ def parse_jellyfin_timestamp(value: object) -> datetime | None:
 
 def expand_path(value: str | Path) -> Path:
     return Path(os.path.expanduser(str(value)))
+
+
+def file_signature(path: str | Path) -> tuple[int, int] | None:
+    """Return ``(mtime_ns, size)`` so config edits are noticed.
+
+    Size is included because a quick rewrite can land within the same
+    filesystem timestamp tick on some editors.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
 
 def parse_episode(name: str) -> tuple[int, int] | None:
@@ -897,6 +914,42 @@ class Watcher:
         self._last_profile_reload = utc_now()
         self._skip_notified: set[str] = set()
 
+    def apply_config(self, config: dict) -> None:
+        """Swap in a reloaded config while the poll loop keeps running.
+
+        The config file is shared between the CLI and the service, so editing
+        it should not require remembering to restart.  ``state_file`` and
+        ``log_file`` are bound at startup and only take effect after a
+        restart; everything else is read from ``self.config`` per poll.
+        """
+        previous = self.config
+        config["_path"] = previous.get("_path")
+        changed = sorted(
+            key
+            for key in set(previous) | set(config)
+            if previous.get(key) != config.get(key)
+        )
+        restart_only = sorted(
+            key
+            for key in RESTART_ONLY_CONFIG_KEYS
+            if previous.get(key) != config.get(key)
+        )
+        self.config = config
+        self.client.url = str(config.get("jellyfin_url") or "").rstrip("/")
+        self.client.api_key = str(config.get("api_key") or "")
+        if previous.get("history_files") != config.get("history_files"):
+            # Re-read the new history files on the next poll rather than
+            # waiting for reload_history_seconds to elapse.
+            self._last_profile_reload = 0.0
+        if changed:
+            LOGGER.info("Reloaded config; changed: %s", ", ".join(changed))
+        if restart_only:
+            LOGGER.warning(
+                "Config changed %s; restart mp4ify-watcher.service to apply "
+                "that setting.",
+                ", ".join(restart_only),
+            )
+
     # -- Jellyfin ---------------------------------------------------------
 
     def played_items(self) -> list[dict]:
@@ -1402,6 +1455,40 @@ def load_config(path: str | None, required: bool = True) -> dict:
     return config
 
 
+def reload_config_if_changed(
+    watcher: "Watcher",
+    path: str | Path,
+    signature: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    """Apply a config edit to a running watcher.
+
+    Returns the signature to compare against next time.  A broken or
+    half-written file leaves the old settings in place and is retried when the
+    file changes again.
+    """
+    current = file_signature(path)
+    if current == signature:
+        return signature
+    if current is None:
+        LOGGER.warning(
+            "Config %s disappeared; keeping the loaded settings.", path
+        )
+        return None
+    try:
+        watcher.apply_config(load_config(str(path)))
+    except SystemExit as exc:
+        LOGGER.warning("Could not reload config: %s", exc)
+    return current
+
+
+def poll_seconds_from_config(config: dict) -> int:
+    try:
+        value = int(config.get("poll_seconds", 60) or 60)
+    except (TypeError, ValueError):
+        value = 60
+    return max(10, value)
+
+
 def inferred_base(profiles: dict[str, ShowProfile]) -> str:
     bases = [item.base_path for item in profiles.values() if item.base_path]
     if not bases:
@@ -1755,7 +1842,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     watcher = Watcher(config, state, client, profiles, aliases)
 
-    poll_seconds = max(10, int(config.get("poll_seconds", 60)))
+    poll_seconds = poll_seconds_from_config(config)
     if args.once or not args.watch:
         try:
             converted = watcher.poll(
@@ -1768,9 +1855,12 @@ def main(argv: list[str] | None = None) -> int:
         LOGGER.info("Poll complete; %d conversion(s).", len(converted))
         return 0
 
+    config_path = str(config["_path"])
+    signature = file_signature(config_path)
     LOGGER.info("Watching Jellyfin every %d second(s).", poll_seconds)
     try:
         while True:
+            signature = reload_config_if_changed(watcher, config_path, signature)
             try:
                 watcher.poll(
                     include_existing=args.include_existing,
@@ -1780,7 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
                 LOGGER.warning("%s", exc)
             except Exception:  # noqa: BLE001 - keep the daemon alive
                 LOGGER.exception("Unexpected error while polling")
-            time.sleep(poll_seconds)
+            time.sleep(poll_seconds_from_config(watcher.config))
     except KeyboardInterrupt:
         LOGGER.info("Stopped.")
     return 0

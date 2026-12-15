@@ -160,14 +160,17 @@ show.
 ### Configuration
 
 The config is plain JSON; `--init-config` writes the defaults below. Relative
-paths and `~` are expanded. The service reads the file once at startup, so
-restart it after editing:
+paths and `~` are expanded. A running watcher checks the file on every poll and
+applies changes automatically, including the API key, Jellyfin URL, poll
+interval and `ignore_shows`. A broken or half-written file is ignored until the
+next save, so the old settings stay active. `state_file` and `log_file` are
+bound at startup; restart the service after changing those:
 
 ```bash
 systemctl --user restart mp4ify-watcher.service
 ```
 
-Only shell history is re-read automatically (every `reload_history_seconds`).
+Shell history is re-read every `reload_history_seconds`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

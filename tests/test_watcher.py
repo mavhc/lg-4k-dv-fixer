@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -735,6 +736,139 @@ class TestConfig(unittest.TestCase):
             "c": self.module.ShowProfile(show_key="c", base_path="/two"),
         }
         self.assertEqual(self.module.inferred_base(profiles), "/two")
+
+
+class TestConfigReload(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module("watch_jellyfin", "watch_jellyfin.py")
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.config_path = self.root / "config.json"
+        self.state_path = self.root / "state.json"
+        self.log_path = self.root / "watcher.log"
+        self.watcher = self.make_watcher()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def make_watcher(self, **overrides) -> object:
+        config = {
+            "api_key": "old-key",
+            "jellyfin_url": "http://old:8096",
+            "poll_seconds": 60,
+            "state_file": str(self.state_path),
+            "log_file": str(self.log_path),
+            "history_files": ["/tmp/history"],
+        }
+        config.update(overrides)
+        state = self.module.State(self.state_path)
+        return self.module.Watcher(
+            config,
+            state,
+            self.module.JellyfinClient("http://old:8096", "old-key"),
+            {},
+            {},
+        )
+
+    def apply(self, **overrides) -> None:
+        config = dict(self.watcher.config)
+        config.update(overrides)
+        self.watcher.apply_config(config)
+
+    def test_live_settings_are_applied(self) -> None:
+        self.apply(
+            api_key="new-key",
+            jellyfin_url="http://new:8096/",
+            poll_seconds=15,
+            history_files=["/tmp/other-history"],
+        )
+        self.assertEqual(self.watcher.client.api_key, "new-key")
+        self.assertEqual(self.watcher.client.url, "http://new:8096")
+        self.assertEqual(self.watcher.config["poll_seconds"], 15)
+        # The next poll should re-learn from the new history file.
+        self.assertEqual(self.watcher._last_profile_reload, 0.0)
+
+    def test_restart_only_keys_warn(self) -> None:
+        with self.assertLogs(self.module.LOGGER, level="WARNING") as logs:
+            self.apply(state_file=str(self.root / "elsewhere.json"))
+        output = "\n".join(logs.output)
+        self.assertIn("state_file", output)
+        self.assertIn("restart", output)
+
+    def test_reload_if_changed_applies_a_new_file(self) -> None:
+        self.config_path.write_text(
+            json.dumps({"api_key": "first", "poll_seconds": 60}),
+            encoding="utf-8",
+        )
+        signature = self.module.file_signature(self.config_path)
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "api_key": "second",
+                    "poll_seconds": 30,
+                    "base_path": "/media",
+                    "state_file": str(self.state_path),
+                    "log_file": str(self.log_path),
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = self.module.reload_config_if_changed(
+            self.watcher, self.config_path, signature
+        )
+        self.assertEqual(self.watcher.config["api_key"], "second")
+        self.assertEqual(self.watcher.config["base_path"], "/media")
+        self.assertEqual(self.watcher.client.api_key, "second")
+        self.assertNotEqual(result, signature)
+        self.assertEqual(result, self.module.file_signature(self.config_path))
+
+    def test_reload_if_changed_ignores_unchanged_file(self) -> None:
+        self.config_path.write_text("{}", encoding="utf-8")
+        signature = self.module.file_signature(self.config_path)
+        original = self.watcher.config
+        result = self.module.reload_config_if_changed(
+            self.watcher, self.config_path, signature
+        )
+        self.assertEqual(result, signature)
+        self.assertIs(self.watcher.config, original)
+
+    def test_broken_config_keeps_running_settings(self) -> None:
+        self.config_path.write_text("{not json", encoding="utf-8")
+        original = self.watcher.config
+        with self.assertLogs(self.module.LOGGER, level="WARNING") as logs:
+            result = self.module.reload_config_if_changed(
+                self.watcher, self.config_path, None
+            )
+        self.assertIs(self.watcher.config, original)
+        self.assertIsNotNone(result)
+        self.assertIn("Could not reload config", "\n".join(logs.output))
+
+    def test_missing_config_keeps_running_settings(self) -> None:
+        original = self.watcher.config
+        with self.assertLogs(self.module.LOGGER, level="WARNING") as logs:
+            result = self.module.reload_config_if_changed(
+                self.watcher, self.config_path, ("signature", 1)
+            )
+        self.assertIs(self.watcher.config, original)
+        self.assertIsNone(result)
+        self.assertIn("disappeared", "\n".join(logs.output))
+
+    def test_poll_seconds_floor_and_fallback(self) -> None:
+        self.assertEqual(
+            self.module.poll_seconds_from_config({"poll_seconds": 1}), 10
+        )
+        self.assertEqual(
+            self.module.poll_seconds_from_config({"poll_seconds": "30"}), 30
+        )
+        self.assertEqual(
+            self.module.poll_seconds_from_config({"poll_seconds": "nope"}), 60
+        )
+        self.assertEqual(
+            self.module.poll_seconds_from_config({"poll_seconds": None}), 60
+        )
 
 
 if __name__ == "__main__":
