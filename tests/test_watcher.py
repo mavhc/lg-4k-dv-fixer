@@ -83,6 +83,43 @@ class TestNames(unittest.TestCase):
         )
         self.assertEqual(self.module.item_last_played({}), "")
 
+    def test_credits_start_from_chapters(self) -> None:
+        item = {
+            "Chapters": [
+                {"Name": "Intro", "StartPositionTicks": 100},
+                {"Name": "End Credits", "StartPositionTicks": 9000},
+            ]
+        }
+        self.assertEqual(self.module.item_credits_start(item), 9000)
+        self.assertIsNone(
+            self.module.item_credits_start(
+                {"Chapters": [{"Name": "Intro", "StartPositionTicks": 100}]}
+            )
+        )
+        self.assertIsNone(self.module.item_credits_start({}))
+
+    def test_session_episode_and_position(self) -> None:
+        session = {
+            "NowPlayingItem": {
+                "Type": "Episode",
+                "SeriesName": "Silo",
+                "ParentIndexNumber": 3,
+                "IndexNumber": 7,
+                "Path": "/media/Silo.S03E07.mkv",
+            },
+            "PlayState": {"PositionTicks": 1234},
+        }
+        item = self.module.session_episode_item(session)
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertEqual(self.module.item_stable_key(item), "silo|3|7")
+        self.assertEqual(self.module.session_position_ticks(session), 1234)
+        self.assertIsNone(
+            self.module.session_episode_item(
+                {"NowPlayingItem": {"Type": "Movie", "Name": "Film"}}
+            )
+        )
+
 
 class TestHdrDetection(unittest.TestCase):
     @classmethod
@@ -401,14 +438,22 @@ class TestNextEpisode(unittest.TestCase):
 
 
 class FakeClient:
-    def __init__(self, items: list[dict]) -> None:
+    def __init__(
+        self,
+        items: list[dict],
+        sessions: list[dict] | None = None,
+    ) -> None:
         self.items = items
+        self.active_sessions = sessions or []
 
     def users(self) -> list[dict]:
         return [{"Id": "user-1", "Name": "Test"}]
 
     def played_episodes(self, user_id: str, limit: int = 100) -> list[dict]:
         return list(self.items)
+
+    def sessions(self) -> list[dict]:
+        return list(self.active_sessions)
 
 
 class RecordingWatcher:
@@ -454,7 +499,43 @@ class TestWatcherFlow(unittest.TestCase):
             "UserData": {"LastPlayedDate": date},
         }
 
-    def make_watcher(self, items, profiles=None, aliases=None):
+    def item_with_credits(
+        self,
+        item_id: str,
+        episode: int,
+        date: str,
+        runtime: int = 10000,
+        credits: int = 9500,
+    ) -> dict:
+        item = self.item(item_id, episode, date)
+        item["RunTimeTicks"] = runtime
+        item["Chapters"] = [
+            {"Name": "Chapter 01", "StartPositionTicks": 0},
+            {"Name": "End Credits", "StartPositionTicks": credits},
+        ]
+        return item
+
+    def playing_session(
+        self,
+        episode: int,
+        position: int,
+        runtime: int = 10000,
+        show: str = "Show",
+    ) -> dict:
+        return {
+            "Id": "session-1",
+            "NowPlayingItem": {
+                "Type": "Episode",
+                "SeriesName": show,
+                "ParentIndexNumber": 1,
+                "IndexNumber": episode,
+                "RunTimeTicks": runtime,
+                "Path": str(self.source / f"Show.S01E{episode:02d}.mkv"),
+            },
+            "PlayState": {"PositionTicks": position},
+        }
+
+    def make_watcher(self, items, profiles=None, aliases=None, sessions=None):
         state = self.module.State(self.root / "state.json")
         state.data["initialized"] = True
         config = {
@@ -467,7 +548,11 @@ class TestWatcherFlow(unittest.TestCase):
         }
         profiles = profiles or {}
         return RecordingWatcher(
-            config, state, FakeClient(items), profiles, aliases or {}
+            config,
+            state,
+            FakeClient(items, sessions),
+            profiles,
+            aliases or {},
         )
 
     def test_first_run_seeds_without_converting(self) -> None:
@@ -545,6 +630,131 @@ class TestWatcherFlow(unittest.TestCase):
         converted = watcher.poll()
         self.assertEqual(converted, [])
         self.assertEqual(watcher.commands, [])
+
+    def test_waits_while_the_played_episode_is_still_playing(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        watcher = self.make_watcher(
+            [self.item_with_credits("ep1", 1, "2026-01-01")],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+            sessions=[self.playing_session(1, 9600)],
+        )
+        converted = watcher.poll()
+        self.assertEqual(converted, [])
+        self.assertEqual(watcher.commands, [])
+        self.assertFalse(watcher.state.is_seen("ep1"))
+        self.assertIsNotNone(watcher.state.last_playing("show"))
+        self.assertTrue(watcher.has_active_playback())
+
+    def test_other_show_playing_does_not_block(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        watcher = self.make_watcher(
+            [self.item("ep1", 1, "2026-01-01")],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+            sessions=[self.playing_session(1, 100, show="Other Show")],
+        )
+        watcher.config["require_credits"] = False
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+        self.assertTrue(converted[0].endswith("Show.S01E02.mkv"))
+
+    def test_waits_two_minutes_after_playback_stops(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        watcher = self.make_watcher(
+            [self.item_with_credits("ep1", 1, "2026-01-01")],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+            sessions=[self.playing_session(1, 9600)],
+        )
+        self.assertEqual(watcher.poll(), [])
+
+        watcher.client.active_sessions = []
+        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(watcher.commands, [])
+        self.assertFalse(watcher.has_active_playback())
+        stopped = watcher.state.last_stopped("show")
+        self.assertIsNotNone(stopped)
+
+        # Pretend the grace period has elapsed.
+        watcher.state.data["last_stopped"]["show"] = self.module.utc_now() - 121
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+        self.assertTrue(converted[0].endswith("Show.S01E02.mkv"))
+
+    def test_waits_until_playback_reaches_the_credits(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        watcher = self.make_watcher(
+            [self.item_with_credits("ep1", 1, "2026-01-01")],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+            sessions=[self.playing_session(1, 9000)],
+        )
+        self.assertEqual(watcher.poll(), [])
+
+        # Playback stopped before the credits chapter; bypass the settling
+        # window to exercise the credits check itself.
+        watcher.client.active_sessions = []
+        watcher.poll()
+        watcher.state.data["last_stopped"]["show"] = self.module.utc_now() - 121
+        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(watcher.commands, [])
+
+        watcher.state.record_playback("show|1|1", 9600, 10000)
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+        self.assertTrue(converted[0].endswith("Show.S01E02.mkv"))
+
+    def test_no_observed_position_falls_back_to_played(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        watcher = self.make_watcher(
+            [self.item_with_credits("ep1", 1, "2026-01-01")],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+        )
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+        self.assertTrue(converted[0].endswith("Show.S01E02.mkv"))
+
+    def test_credits_fallback_uses_runtime_percent(self) -> None:
+        profile = self.module.ShowProfile(
+            show_key="show",
+            source_dirs={1: str(self.source)},
+        )
+        item = self.item("ep1", 1, "2026-01-01")
+        item["RunTimeTicks"] = 10000
+        watcher = self.make_watcher(
+            [item],
+            profiles={"show": profile},
+            aliases={"show": "show"},
+        )
+        watcher.state.record_playback("show|1|1", 9400, 10000)
+        self.assertEqual(watcher.poll(), [])
+        self.assertEqual(watcher.commands, [])
+
+        watcher.state.record_playback("show|1|1", 9600, 10000)
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
+
+    def test_missing_runtime_does_not_block_conversion(self) -> None:
+        watcher = self.make_watcher([self.item("ep1", 1, "2026-01-01")])
+        converted = watcher.poll()
+        self.assertEqual(len(converted), 1)
 
     def test_uses_highest_played_episode_when_catching_up(self) -> None:
         profile = self.module.ShowProfile(
@@ -736,6 +946,43 @@ class TestConfig(unittest.TestCase):
             "c": self.module.ShowProfile(show_key="c", base_path="/two"),
         }
         self.assertEqual(self.module.inferred_base(profiles), "/two")
+
+    def test_playback_defaults(self) -> None:
+        config = self.module.default_config()
+        self.assertEqual(config["playback_stop_grace_seconds"], 120)
+        self.assertTrue(config["require_credits"])
+        self.assertEqual(config["credits_fallback_percent"], 95)
+        self.assertEqual(config["playing_poll_seconds"], 10)
+
+    def test_playing_poll_seconds_floor(self) -> None:
+        self.assertEqual(
+            self.module.playing_poll_seconds_from_config(
+                {"playing_poll_seconds": 1}
+            ),
+            5,
+        )
+        self.assertEqual(
+            self.module.playing_poll_seconds_from_config(
+                {"playing_poll_seconds": "15"}
+            ),
+            15,
+        )
+        self.assertEqual(
+            self.module.playing_poll_seconds_from_config(
+                {"playing_poll_seconds": "invalid"}
+            ),
+            10,
+        )
+
+    def test_playback_position_only_moves_forward(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            state = self.module.State(Path(raw) / "state.json")
+            state.record_playback("show|1|1", 9000, 10000)
+            state.record_playback("show|1|1", 8000, 10000)
+            self.assertEqual(state.playback_position("show|1|1"), 9000)
+            state.record_playback("show|1|1", 9600, 10000)
+            self.assertEqual(state.playback_position("show|1|1"), 9600)
+            self.assertIsNone(state.playback_position("missing"))
 
 
 class TestConfigReload(unittest.TestCase):

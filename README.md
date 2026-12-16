@@ -109,9 +109,11 @@ conversion; use `-k` when you want to keep it.
 
 Converting a whole season up front can need more free space than the downloads
 volume has. `watch_jellyfin.py` keeps only one episode ahead: it polls
-Jellyfin, and when an episode is marked played it runs `mp4ify.py` for the next
-episode in the same source folder, reusing the options used last time for that
-show.
+Jellyfin, and once an episode has been watched through its credits and playback
+has stopped, it runs `mp4ify.py` for the next episode in the same source folder,
+reusing the options used last time for that show. It does not start while the
+episode is still playing, so a learned `-r` cannot delete a file that is open
+on a TV.
 
 ### Setup
 
@@ -179,6 +181,7 @@ Shell history is re-read every `reload_history_seconds`.
 | `user_id` | empty | Watch one user; empty watches every enabled user. `JELLYFIN_USER_ID` overrides it. |
 | `base_path` | inferred | MP4 library passed to `mp4ify.py -b`. |
 | `poll_seconds` | `60` | How often to ask Jellyfin. |
+| `playing_poll_seconds` | `10` | Poll this often while an episode is playing, so credits and the stop are noticed promptly. |
 | `min_free_gb` | `10` | Wait rather than convert below this much free space. |
 | `retry_seconds` | `3600` | Backoff after a failed conversion. |
 | `deferred_seconds` | `1800` | Re-check interval when the next episode has not appeared or the source path is unresolved. |
@@ -186,6 +189,9 @@ Shell history is re-read every `reload_history_seconds`.
 | `allow_remove_previous` | `true` | Honour a learned `-r`, which deletes the previous episode's MP4. Set `false` to keep them. |
 | `skip_non_hdr` | `true` | Skip shows that Jellyfin reports as SDR. This tool exists for HDR/DV remuxes; unknown video metadata is not skipped. |
 | `ignore_shows` | `[]` | Series names to skip unconditionally (matched like history names, so punctuation and apostrophes do not matter). |
+| `playback_stop_grace_seconds` | `120` | Wait this long after a show stops playing before starting its next conversion. |
+| `require_credits` | `true` | Require the played episode to have reached its credits chapter before converting the next one. |
+| `credits_fallback_percent` | `95` | When an episode has no credits chapter, treat this percentage of its runtime as the credits point. |
 | `history_files` | bash and zsh history | Where to learn per-show options. |
 | `reload_history_seconds` | `600` | Re-read history so options from new commands are picked up. Set `0` to learn only at startup. |
 | `state_file` | `~/.local/state/mp4ify-watcher/state.json` | Seen/converted/failed memory. |
@@ -195,7 +201,22 @@ Shell history is re-read every `reload_history_seconds`.
 ### How it behaves
 
 - Triggers only when Jellyfin reports the episode as played. It does not
-  convert on playback progress.
+  convert on playback progress alone.
+- Jellyfin can mark an episode played before the credits have finished (often
+  at about 90%). The watcher asks Jellyfin for active sessions, records the
+  furthest playback position it sees, and will not start while any episode of
+  that show is still playing. This also prevents `-r` from deleting a file that
+  is still open on a TV.
+- While an episode is playing, polling speeds up to `playing_poll_seconds`
+  (ten seconds by default) so the credits position and the final stop are
+  observed accurately.
+- After playback stops it waits `playback_stop_grace_seconds` (two minutes by
+  default) before running anything.
+- It then requires the episode to have reached its `Credits` or `End Credits`
+  chapter. If the file has no credits chapter, `credits_fallback_percent` of
+  the runtime is used instead. Episodes with no runtime metadata, or plays the
+  watcher did not sample (for example while the service was stopped), fall back
+  to Jellyfin's played flag rather than stalling forever.
 - Finds the next episode by `SxxExx` in the same source folder. If that season
   has no later episode, it looks in a later season folder of the same show. If
   the next episode has not appeared yet, it checks again after

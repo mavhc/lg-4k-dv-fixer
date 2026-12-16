@@ -644,7 +644,7 @@ class JellyfinClient:
                 "Recursive": "true",
                 "IncludeItemTypes": "Episode",
                 "Filters": "IsPlayed",
-                "Fields": "Path,MediaStreams",
+                "Fields": "Path,MediaStreams,Chapters",
                 "EnableUserData": "true",
                 "SortBy": "DatePlayed",
                 "SortOrder": "Descending",
@@ -652,6 +652,13 @@ class JellyfinClient:
             },
         )
         return list(data.get("Items") or [])
+
+    def sessions(self) -> list[dict]:
+        """Return Jellyfin's active sessions, including playback state."""
+        data = self._get("/Sessions")
+        if not isinstance(data, list):
+            raise JellyfinError("Jellyfin /Sessions did not return a list")
+        return data
 
 
 def item_episode(item: dict) -> tuple[int | None, int | None]:
@@ -725,6 +732,72 @@ def item_is_hdr(item: dict) -> bool | None:
     return False
 
 
+def item_runtime_ticks(item: dict) -> int | None:
+    """Return a positive runtime in Jellyfin ticks, if it is known."""
+    value = item.get("RunTimeTicks")
+    try:
+        ticks = int(value)
+    except (TypeError, ValueError):
+        return None
+    return ticks if ticks > 0 else None
+
+
+def item_credits_start(item: dict) -> int | None:
+    """Return the start of the credits chapter, in Jellyfin ticks.
+
+    Jellyfin exposes chapter names from the MP4.  Both the detected
+    ``End Credits`` marker and source chapters such as ``Credits`` are
+    accepted.
+    """
+    for chapter in item.get("Chapters") or []:
+        name = str(chapter.get("Name") or "").casefold()
+        if "credit" not in name:
+            continue
+        try:
+            start = int(chapter.get("StartPositionTicks"))
+        except (TypeError, ValueError):
+            continue
+        if start > 0:
+            return start
+    return None
+
+
+def item_stable_key(item: dict) -> str | None:
+    season, episode = item_episode(item)
+    show_key = item_show_key(item)
+    if not show_key or season is None or episode is None:
+        return None
+    return episode_state_key(show_key, season, episode)
+
+
+def session_episode_item(session: dict) -> dict | None:
+    """Return the episode a Jellyfin session is currently playing."""
+    item = session.get("NowPlayingItem") or {}
+    if not isinstance(item, dict):
+        return None
+    item_type = str(item.get("Type") or "").lower()
+    if item_type and item_type != "episode":
+        return None
+    season, episode = item_episode(item)
+    if season is None or episode is None:
+        return None
+    return item
+
+
+def session_position_ticks(session: dict) -> int | None:
+    """Return the current playback position from a Jellyfin session."""
+    play_state = session.get("PlayState") or {}
+    value = play_state.get("PositionTicks")
+    if value is None:
+        item = session.get("NowPlayingItem") or {}
+        user_data = item.get("UserData") or {}
+        value = user_data.get("PlaybackPositionTicks")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def dedupe_items(items: list[dict]) -> list[dict]:
     seen: dict[str, dict] = {}
     for item in items:
@@ -763,6 +836,9 @@ class State:
             "converted": dict(data.get("converted") or {}),
             "attempts": dict(data.get("attempts") or {}),
             "deferred": dict(data.get("deferred") or {}),
+            "playback": dict(data.get("playback") or {}),
+            "last_playing": dict(data.get("last_playing") or {}),
+            "last_stopped": dict(data.get("last_stopped") or {}),
         }
 
     def save(self) -> None:
@@ -834,6 +910,75 @@ class State:
     def clear_deferred(self, key: str) -> None:
         self.data["deferred"].pop(key, None)
 
+    # -- playback observation -------------------------------------------
+
+    def record_playback(
+        self,
+        stable_key: str | None,
+        position_ticks: int | None,
+        runtime_ticks: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Remember the furthest point seen in a playing episode.
+
+        Jellyfin resets ``PlaybackPositionTicks`` to zero once an item is
+        marked played, so the watcher has to record progress while the item is
+        still playing.
+        """
+        if not stable_key:
+            return
+        timestamp = now or utc_now()
+        record = self.data["playback"].setdefault(stable_key, {})
+        try:
+            position = int(position_ticks)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            position = None
+        if position is not None:
+            try:
+                previous = int(record.get("position") or 0)
+            except (TypeError, ValueError):
+                previous = 0
+            record["position"] = max(previous, position)
+        try:
+            runtime = int(runtime_ticks)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            runtime = None
+        if runtime is not None and runtime > 0:
+            record["runtime"] = runtime
+        record["last_seen"] = timestamp
+
+    def playback_position(self, stable_key: str | None) -> int | None:
+        if not stable_key:
+            return None
+        record = self.data["playback"].get(stable_key) or {}
+        try:
+            return int(record.get("position"))
+        except (TypeError, ValueError):
+            return None
+
+    def mark_playing(self, show_key: str, now: float | None = None) -> None:
+        if show_key:
+            self.data["last_playing"][show_key] = now or utc_now()
+
+    def last_playing(self, show_key: str) -> float | None:
+        try:
+            return float(self.data["last_playing"].get(show_key))
+        except (TypeError, ValueError):
+            return None
+
+    def mark_stopped(self, show_key: str, now: float | None = None) -> None:
+        if show_key:
+            self.data["last_stopped"][show_key] = now or utc_now()
+
+    def last_stopped(self, show_key: str) -> float | None:
+        try:
+            return float(self.data["last_stopped"].get(show_key))
+        except (TypeError, ValueError):
+            return None
+
+    def clear_stopped(self, show_key: str) -> None:
+        self.data["last_stopped"].pop(show_key, None)
+
     def prune(self, maximum: int = 10000) -> None:
         def timestamp(pair: tuple[str, object]) -> float:
             try:
@@ -845,12 +990,26 @@ class State:
             ("seen", maximum),
             ("seen_keys", maximum),
             ("deferred", 2000),
+            ("last_playing", 2000),
+            ("last_stopped", 2000),
         ):
             values = self.data.get(name) or {}
             if len(values) <= limit:
                 continue
             ordered = sorted(values.items(), key=timestamp)
             self.data[name] = dict(ordered[-limit:])
+
+        playback = self.data.get("playback") or {}
+        if len(playback) > maximum:
+            def playback_timestamp(pair: tuple[str, object]) -> float:
+                record = pair[1] if isinstance(pair[1], dict) else {}
+                try:
+                    return float(record.get("last_seen", 0))
+                except (TypeError, ValueError):
+                    return 0.0
+
+            ordered = sorted(playback.items(), key=playback_timestamp)
+            self.data["playback"] = dict(ordered[-maximum:])
 
 
 # ---------------------------------------------------------------------------
@@ -869,6 +1028,8 @@ class Candidate:
     played_path: str | None
     date_played: str
     is_hdr: bool | None = None
+    credits_start: int | None = None
+    runtime_ticks: int | None = None
 
 
 def ignored_show_keys(config: dict) -> set[str]:
@@ -913,6 +1074,7 @@ class Watcher:
         self._last_space_warning = 0.0
         self._last_profile_reload = utc_now()
         self._skip_notified: set[str] = set()
+        self._active_shows: set[str] = set()
 
     def apply_config(self, config: dict) -> None:
         """Swap in a reloaded config while the poll loop keeps running.
@@ -964,6 +1126,114 @@ class Watcher:
         for user in users:
             items.extend(self.client.played_episodes(user["Id"]))
         return dedupe_items(items)
+
+    # -- playback gating --------------------------------------------------
+
+    def record_sessions(self, sessions: list[dict], now: float) -> None:
+        """Record what is playing and remember where playback reached.
+
+        Jellyfin marks an episode played before the credits have finished, so
+        the position has to be sampled while the session is still active.
+        """
+        active: set[str] = set()
+        for session in sessions:
+            item = session_episode_item(session)
+            if item is None:
+                continue
+            show_key = item_show_key(item)
+            if not show_key:
+                continue
+            active.add(show_key)
+            self.state.mark_playing(show_key, now)
+            self.state.clear_stopped(show_key)
+            self.state.record_playback(
+                item_stable_key(item),
+                session_position_ticks(session),
+                item_runtime_ticks(item),
+                now,
+            )
+        self._active_shows = active
+
+        # A session disappears between polls when playback stops.  Start the
+        # settling window when that is first seen, so a stop just before a poll
+        # still gets the full grace period.
+        for show_key in list(self.state.data["last_playing"]):
+            if show_key in active:
+                continue
+            if self.state.last_stopped(show_key) is not None:
+                continue
+            last_seen = self.state.last_playing(show_key)
+            if last_seen is None:
+                continue
+            # If the watcher was down for a long time, the grace period has
+            # already passed; do not impose a fresh wait on every restart.
+            self.state.mark_stopped(
+                show_key, now if now - last_seen <= 3600 else last_seen
+            )
+
+    def has_active_playback(self) -> bool:
+        return bool(self._active_shows)
+
+    def sessions_playing_show(
+        self, sessions: list[dict], show_key: str
+    ) -> bool:
+        for session in sessions:
+            item = session_episode_item(session)
+            if item is not None and item_show_key(item) == show_key:
+                return True
+        return False
+
+    def credits_threshold(self, candidate: Candidate) -> int | None:
+        """Return the position an episode must reach to count as watched."""
+        runtime = candidate.runtime_ticks
+        if candidate.credits_start and (
+            runtime is None or 0 < candidate.credits_start < runtime
+        ):
+            return candidate.credits_start
+        if not runtime:
+            return None
+        try:
+            percent = float(self.config.get("credits_fallback_percent", 95) or 95)
+        except (TypeError, ValueError):
+            percent = 95.0
+        percent = min(100.0, max(0.0, percent))
+        return int(runtime * percent / 100.0)
+
+    def playback_hold_reason(
+        self, candidate: Candidate, now: float
+    ) -> str | None:
+        """Return why playback must settle before converting this candidate."""
+        if candidate.show_key in self._active_shows:
+            return "playing"
+        try:
+            grace = max(
+                0,
+                int(self.config.get("playback_stop_grace_seconds", 120) or 0),
+            )
+        except (TypeError, ValueError):
+            grace = 120
+        stopped = self.state.last_stopped(candidate.show_key)
+        if stopped is not None and now - stopped < grace:
+            return "settling"
+        if not self.config.get("require_credits", True):
+            return None
+        threshold = self.credits_threshold(candidate)
+        if threshold is None:
+            # No runtime or chapter metadata: Jellyfin cannot tell us where
+            # the credits are, so do not stall the show forever.
+            return None
+        stable = episode_state_key(
+            candidate.show_key, candidate.season, candidate.episode
+        )
+        position = self.state.playback_position(stable)
+        if position is None:
+            # The watcher did not sample this play (it was stopped, or the
+            # episode was played before this feature existed).  Fall back to
+            # Jellyfin's played flag rather than stalling the show forever.
+            return None
+        if position < threshold:
+            return "before-credits"
+        return None
 
     # -- candidates -------------------------------------------------------
 
@@ -1019,6 +1289,8 @@ class Watcher:
                     played_path=item.get("Path"),
                     date_played=item_last_played(item),
                     is_hdr=item_is_hdr(item),
+                    credits_start=item_credits_start(item),
+                    runtime_ticks=item_runtime_ticks(item),
                 )
             else:
                 candidate.item_ids.append(item_id)
@@ -1030,6 +1302,8 @@ class Watcher:
                     candidate.date_played = item_last_played(item)
                     candidate.series_name = series
                     candidate.is_hdr = item_is_hdr(item)
+                    candidate.credits_start = item_credits_start(item)
+                    candidate.runtime_ticks = item_runtime_ticks(item)
         return list(groups.values())
 
     def mark_candidate_seen(self, candidate: Candidate, now: float) -> None:
@@ -1189,6 +1463,8 @@ class Watcher:
         )
         reference = datetime.now(timezone.utc)
 
+        self.record_sessions(self.client.sessions(), now)
+
         for candidate in self.candidates(items):
             reason = candidate_skip_reason(self.config, candidate)
             if reason:
@@ -1227,6 +1503,62 @@ class Watcher:
                         )
                         self.mark_candidate_seen(candidate, now)
                         continue
+
+            hold = self.playback_hold_reason(candidate, now)
+            if hold:
+                stable = episode_state_key(
+                    candidate.show_key, candidate.season, candidate.episode
+                )
+                notice_key = (
+                    f"playback:{hold}:{stable}"
+                    if hold == "before-credits"
+                    else f"playback:{hold}:{candidate.show_key}"
+                )
+                if not self.state.is_deferred(
+                    notice_key, defer_seconds, now
+                ):
+                    if hold == "playing":
+                        LOGGER.info(
+                            "Waiting for %s S%02dE%02d to finish playing "
+                            "before converting the next episode.",
+                            candidate.series_name,
+                            candidate.season,
+                            candidate.episode,
+                        )
+                    elif hold == "settling":
+                        LOGGER.info(
+                            "Waiting for playback of %s to settle before "
+                            "converting the next episode.",
+                            candidate.series_name,
+                        )
+                    else:
+                        threshold = self.credits_threshold(candidate)
+                        position = self.state.playback_position(stable)
+                        runtime = candidate.runtime_ticks or 0
+                        if (
+                            runtime
+                            and position is not None
+                            and threshold is not None
+                        ):
+                            LOGGER.info(
+                                "Waiting for %s S%02dE%02d to reach the "
+                                "credits (%.1f%% played, %.1f%% needed).",
+                                candidate.series_name,
+                                candidate.season,
+                                candidate.episode,
+                                position * 100.0 / runtime,
+                                threshold * 100.0 / runtime,
+                            )
+                        else:
+                            LOGGER.info(
+                                "Waiting for %s S%02dE%02d to reach the "
+                                "credits; no playback position seen yet.",
+                                candidate.series_name,
+                                candidate.season,
+                                candidate.episode,
+                            )
+                    self.state.defer(notice_key, now)
+                continue
 
             profile = lookup_profile(
                 self.profiles,
@@ -1375,6 +1707,27 @@ class Watcher:
                 LOGGER.info("[dry-run] Would run: %s", shlex.join(command))
                 continue
 
+            # Re-check just before starting: the user may have opened the
+            # previous episode while this poll was resolving paths.
+            check_now = utc_now()
+            try:
+                sessions = self.client.sessions()
+            except JellyfinError as exc:
+                LOGGER.warning(
+                    "Could not check playback before converting %s: %s",
+                    target.name,
+                    exc,
+                )
+                continue
+            if self.sessions_playing_show(sessions, candidate.show_key):
+                self.record_sessions(sessions, check_now)
+                LOGGER.info(
+                    "Playback started again for %s; not converting %s.",
+                    candidate.series_name,
+                    target.name,
+                )
+                continue
+
             LOGGER.info(
                 "Watched %s S%02dE%02d -> converting %s",
                 candidate.series_name,
@@ -1409,6 +1762,7 @@ def default_config() -> dict:
         "user_id": "",
         "base_path": "",
         "poll_seconds": 60,
+        "playing_poll_seconds": 10,
         "min_free_gb": 10,
         "retry_seconds": 3600,
         "deferred_seconds": 1800,
@@ -1416,6 +1770,9 @@ def default_config() -> dict:
         "allow_remove_previous": True,
         "skip_non_hdr": True,
         "ignore_shows": [],
+        "playback_stop_grace_seconds": 120,
+        "require_credits": True,
+        "credits_fallback_percent": 95,
         "history_files": ["~/.bash_history", "~/.zsh_history"],
         "reload_history_seconds": 600,
         "state_file": str(DEFAULT_STATE_PATH),
@@ -1487,6 +1844,14 @@ def poll_seconds_from_config(config: dict) -> int:
     except (TypeError, ValueError):
         value = 60
     return max(10, value)
+
+
+def playing_poll_seconds_from_config(config: dict) -> int:
+    try:
+        value = int(config.get("playing_poll_seconds", 10) or 10)
+    except (TypeError, ValueError):
+        value = 10
+    return max(5, value)
 
 
 def inferred_base(profiles: dict[str, ShowProfile]) -> str:
@@ -1870,7 +2235,15 @@ def main(argv: list[str] | None = None) -> int:
                 LOGGER.warning("%s", exc)
             except Exception:  # noqa: BLE001 - keep the daemon alive
                 LOGGER.exception("Unexpected error while polling")
-            time.sleep(poll_seconds_from_config(watcher.config))
+            interval = poll_seconds_from_config(watcher.config)
+            if watcher.has_active_playback():
+                # Sample playback positions often enough to see the credits
+                # and to notice a stop promptly.
+                interval = min(
+                    interval,
+                    playing_poll_seconds_from_config(watcher.config),
+                )
+            time.sleep(interval)
     except KeyboardInterrupt:
         LOGGER.info("Stopped.")
     return 0
