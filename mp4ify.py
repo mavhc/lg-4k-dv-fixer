@@ -270,6 +270,33 @@ def ensure_hevc_config(path, module=None):
     return ok
 
 
+def infer_missing_dovi_config(path, module=None):
+    """Infer DOVI box fields from frame RPU data when stream metadata is absent."""
+    try:
+        if module is None:
+            module = load_hdr10plus_module()
+        return module.infer_dovi_from_frame(str(path))
+    except (FileNotFoundError, OSError):
+        return None
+
+
+def ensure_dovi_config(path, dovi_config, module=None):
+    """Inject a missing dvcC/dvvC box into an MP4 when RPU data is present."""
+    if not dovi_config:
+        return True
+    try:
+        if module is None:
+            module = load_hdr10plus_module()
+        ok, message = module.repair_dovi_box(str(path), dovi_config)
+    except (FileNotFoundError, OSError) as exc:
+        print(f"  Warning: could not inject Dolby Vision configuration box: {exc}")
+        return False
+
+    if message:
+        print(f"  {message}")
+    return ok
+
+
 def read_text_file(path):
     """Return a log file's contents, or an empty string if it is unreadable."""
     try:
@@ -1452,6 +1479,18 @@ def process_single_file(
     if not probe_ok and not is_hevc:
         if re.search(r"\b(hevc|x265|h265|h\.265)\b", file_path.name, re.IGNORECASE):
             is_hevc = True
+    inferred_dovi = None
+    if probe_ok and is_hevc and not has_dovi:
+        inferred_dovi = infer_missing_dovi_config(file_path)
+        if inferred_dovi is not None:
+            has_dovi = True
+            box_name = "dvcC" if inferred_dovi["dv_profile"] == 5 else "dvvC"
+            print(
+                f"  Warning: source has Dolby Vision RPU data (Profile "
+                f"{inferred_dovi['dv_profile']}) but is missing the "
+                f"stream-level DOVI configuration record ({box_name}); will "
+                f"inject {box_name} into the MP4 automatically."
+            )
     media_info = identify_media(file_path, probe_meta=probe_meta, tags_lower=tags_lower)
 
     if not media_info:
@@ -1623,14 +1662,15 @@ def process_single_file(
                 print(f"  Warning: HDR10+ analysis failed ({exc}); remuxing without it.")
                 hdr_info = None
             if hdr_info is not None:
-                if hdr_info["dovi"] is None:
+                dovi_record = hdr_info["dovi"] or inferred_dovi
+                if dovi_record is None:
                     print(
                         f"  Note: no Dolby Vision metadata found; "
                         f"{requested_text} skipped."
                     )
                 else:
                     hdr_dovi_box = hdr_module.extract_dovi_box(
-                        str(file_path), hdr_info["dovi"]
+                        str(file_path), dovi_record
                     )
                     if hdr_dovi_box is None:
                         print(
@@ -1757,6 +1797,13 @@ def process_single_file(
             else:
                 print("  [DRY RUN] HDR10+ / Dolby Vision processing: skipped (no Dolby Vision metadata)")
 
+        if inferred_dovi is not None:
+            box_name = "dvcC" if inferred_dovi["dv_profile"] == 5 else "dvvC"
+            print(
+                f"  [DRY RUN] Dolby Vision: Would inject missing {box_name} box "
+                f"(Profile {inferred_dovi['dv_profile']}, Level {inferred_dovi['dv_level']})"
+            )
+
         if chapters_list:
             replaced = " (replacing the source chapters)" if source_chapters else ""
             print(
@@ -1879,6 +1926,12 @@ def process_single_file(
             )
             destination.unlink(missing_ok=True)
             return False
+        if inferred_dovi is not None:
+            if not ensure_dovi_config(destination, inferred_dovi):
+                print(
+                    "  Warning: could not inject Dolby Vision configuration "
+                    "record (dvcC/dvvC); output may not play in Dolby Vision."
+                )
         if delete_source:
             print("  Remux complete.")
             if destination.exists() and destination.stat().st_size > 0:

@@ -814,21 +814,153 @@ def repair_hvcc(path):
     return False, f"could not rebuild the HEVC configuration record: {exc}"
 
 
+def _dv_level_for_video(width, height, fps):
+  """Return the Dolby Vision level (1-10) for the given resolution and rate."""
+  pixels_per_sec = (width or 3840) * (height or 2160) * (fps or 24.0)
+  if pixels_per_sec <= 27_648_000:
+    return 1
+  if pixels_per_sec <= 55_296_000:
+    return 2
+  if pixels_per_sec <= 62_208_000:
+    return 3
+  if pixels_per_sec <= 124_416_000:
+    return 4
+  if pixels_per_sec <= 248_832_000:
+    return 6
+  if pixels_per_sec <= 497_664_000:
+    return 9
+  return 10
+
+
+def infer_dovi_from_frame(path):
+  """Infer DOVI configuration fields from the first video frame's RPU metadata.
+
+  Used as a fallback when a container (e.g. an MKV muxed without
+  BlockAdditionMapping) carries Dolby Vision RPU NAL units in the HEVC
+  bitstream but no stream-level DOVI configuration record.  Returns a dict
+  compatible with ``build_dovi_box``, or None if no DV metadata is present.
+  """
+  try:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_streams",
+            "-show_frames",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            "stream=width,height,r_frame_rate,avg_frame_rate,"
+            "color_transfer,color_primaries,color_space,color_range:"
+            "frame=side_data_list,width,height,color_transfer,color_range",
+            "-of",
+            "json",
+            str(path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+      return None
+    data = json.loads(result.stdout)
+  except (OSError, ValueError, json.JSONDecodeError):
+    return None
+
+  frames = data.get("frames") or []
+  if not frames:
+    return None
+  frame = frames[0]
+  side_data_list = frame.get("side_data_list") or []
+
+  dv_meta = None
+  has_rpu = False
+  for sd in side_data_list:
+    sd_type = (sd.get("side_data_type") or "").upper()
+    if "DOLBY VISION METADATA" in sd_type:
+      dv_meta = sd
+      has_rpu = True
+    elif "DOLBY VISION RPU" in sd_type:
+      has_rpu = True
+
+  if not has_rpu:
+    return None
+
+  streams = data.get("streams") or []
+  stream = streams[0] if streams else {}
+
+  color_transfer = (
+      stream.get("color_transfer") or frame.get("color_transfer") or ""
+  ).lower()
+  color_range = (
+      stream.get("color_range") or frame.get("color_range") or ""
+  ).lower()
+
+  dv_meta = dv_meta or {}
+  el_present = 1 if dv_meta.get("disable_residual_flag") == 0 else 0
+
+  if el_present:
+    profile = 7
+    compat = 6 if color_transfer == "smpte2084" else 1
+  elif (
+      dv_meta.get("signal_color_space") == 2
+      or dv_meta.get("signal_eotf") == 65535
+      or (
+          not color_transfer
+          and (
+              dv_meta.get("bl_video_full_range_flag") == 1
+              or color_range == "pc"
+          )
+      )
+  ):
+    profile = 5
+    compat = 0
+  else:
+    profile = 8
+    if color_transfer == "smpte2084":
+      compat = 1
+    elif color_transfer == "arib-std-b67":
+      compat = 4
+    else:
+      compat = 2
+
+  width = stream.get("width") or frame.get("width") or 3840
+  height = stream.get("height") or frame.get("height") or 2160
+  rate = (
+      parse_rate(stream.get("r_frame_rate"))
+      or parse_rate(stream.get("avg_frame_rate"))
+  )
+  fps = float(rate) if rate else 24.0
+  level = _dv_level_for_video(int(width), int(height), fps)
+
+  return {
+      "dv_version_major": 1,
+      "dv_version_minor": 0,
+      "dv_profile": profile,
+      "dv_level": level,
+      "rpu_present_flag": 1,
+      "el_present_flag": el_present,
+      "bl_present_flag": 1,
+      "dv_bl_signal_compatibility_id": compat,
+  }
+
+
 def inject_dovi_box(path, box):
   """Insert dvvC/dvcC into the video sample entry of an MP4.
 
-  The moov is rebuilt and written back in place (normally the last box, so it
-  may grow freely).  Media data and chunk offsets are never touched.
+  Handles both post-mdat moov (default ffmpeg) and pre-mdat moov (-movflags
+  +faststart) by shifting media data and chunk offsets in place when needed.
   """
   if not box:
     return False
 
   file_size = os.path.getsize(path)
   with open(path, "r+b") as handle:
-    moov = next(
-        (b for b in top_level_boxes(handle, file_size) if b[1] == b"moov"),
-        None,
-    )
+    boxes = list(top_level_boxes(handle, file_size))
+    moov = next((b for b in boxes if b[1] == b"moov"), None)
     if moov is None:
       return False
 
@@ -836,6 +968,9 @@ def inject_dovi_box(path, box):
 
     handle.seek(moov_offset)
     moov_data = bytearray(handle.read(moov_size))
+    if _find_dovi_box_in_moov(moov_data) is not None:
+      return True
+
     located = _locate_video_entry(moov_data)
     if not located:
       return False
@@ -852,7 +987,14 @@ def inject_dovi_box(path, box):
       else:
         struct.pack_into(">I", new_moov, offset, size32 + len(box))
 
-    if not _replace_moov(
+    mdat = next((b for b in boxes if b[1] == b"mdat"), None)
+    if mdat is not None and moov_offset < mdat[0]:
+      delta = len(box)
+      _shift_chunk_offsets(new_moov, delta)
+      _shift_tail(handle, moov_offset + moov_size, file_size, delta)
+      handle.seek(moov_offset)
+      handle.write(new_moov)
+    elif not _replace_moov(
         handle, moov_offset, moov_size, new_moov, file_size
     ):
       return False
@@ -861,6 +1003,43 @@ def inject_dovi_box(path, box):
     os.fsync(handle.fileno())
 
   return True
+
+
+def repair_dovi_box(path, dovi):
+  """Ensure an MP4 has a dvcC/dvvC box when its stream carries DV RPU data.
+
+  Returns (ok, message), where message is None if no change was needed.
+  """
+  if not dovi:
+    return True, None
+  try:
+    box = build_dovi_box(dovi)
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+      moov = next(
+          (b for b in top_level_boxes(handle, file_size) if b[1] == b"moov"),
+          None,
+      )
+      if moov is None:
+        return False, "could not locate the MP4 index (moov box)"
+      handle.seek(moov[0])
+      moov_data = handle.read(moov[2])
+      if _find_dovi_box_in_moov(moov_data) is not None:
+        return True, None
+
+    if not inject_dovi_box(path, box):
+      return False, "could not inject the Dolby Vision configuration box"
+
+    profile = int(dovi.get("dv_profile", 8))
+    level = int(dovi.get("dv_level", 6))
+    box_name = "dvcC" if profile == 5 else "dvvC"
+    return (
+        True,
+        f"Dolby Vision: injected missing {box_name} box "
+        f"(Profile {profile}, Level {level}) into MP4.",
+    )
+  except (OSError, ValueError, struct.error) as exc:
+    return False, f"could not inject Dolby Vision configuration box: {exc}"
 
 
 def _make_box(box_type, payload):

@@ -385,6 +385,19 @@ reach the final mux:
 Packet payloads are copied unchanged, so the video and audio data are identical
 to the source after HDR10+ removal.
 
+### Missing Dolby Vision configuration record
+
+Some Dolby Vision MKVs carry RPU metadata in the video stream but no stream-level
+DOVIDecoderConfigurationRecord (`dvcC`/`dvvC`). The RPU data survives the remux,
+but the resulting MP4 can be treated as plain HDR by players because it has no
+Dolby Vision configuration box.
+
+When the source has no Dolby Vision configuration record, `mp4ify.py` checks the
+first frame with `ffprobe` for Dolby Vision metadata, derives the profile, level
+and compatibility fields, and injects the appropriate `dvcC` or `dvvC` box into
+the output MP4. This also works for faststart MP4s whose `moov` box sits before
+`mdat`: media data and chunk offsets are shifted in place rather than rewritten.
+
 ### Dolby Vision metadata at shot cuts
 
 `--dv-at-cuts` (available in both scripts) addresses a different problem: a
