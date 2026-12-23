@@ -102,6 +102,33 @@ LANGUAGE_ALIASES = {
     "sk": "slo", "sl": "slv", "sr": "srp", "bg": "bul", "et": "est",
     "lv": "lav", "lt": "lit", "is": "ice", "fa": "per", "ca": "cat",
     "gl": "glg", "eu": "baq",
+    # ISO 639-2/T variants mapped to the 639-2/B codes ffmpeg uses.
+    "fra": "fre", "deu": "ger", "zho": "chi", "nld": "dut",
+    "ces": "cze", "ell": "gre", "ron": "rum", "slk": "slo",
+    "sqi": "alb", "hye": "arm", "eus": "baq", "kat": "geo",
+    "isl": "ice", "mkd": "mac", "mri": "mao", "msa": "may",
+    "mya": "bur", "fas": "per", "bod": "tib", "cym": "wel",
+    "gle": "gle", "gla": "gla",
+}
+LANGUAGE_NAMES = {
+    "english": "eng", "french": "fre", "german": "ger",
+    "spanish": "spa", "italian": "ita", "japanese": "jpn",
+    "korean": "kor", "portuguese": "por", "chinese": "chi",
+    "hindi": "hin", "dutch": "dut", "swedish": "swe",
+    "norwegian": "nor", "danish": "dan", "finnish": "fin",
+    "polish": "pol", "russian": "rus", "turkish": "tur",
+    "arabic": "ara", "hebrew": "heb", "czech": "cze",
+    "greek": "gre", "hungarian": "hun", "romanian": "rum",
+    "thai": "tha", "ukrainian": "ukr", "vietnamese": "vie",
+    "indonesian": "ind", "malay": "may", "croatian": "hrv",
+    "slovak": "slo", "slovenian": "slv", "serbian": "srp",
+    "bulgarian": "bul", "estonian": "est", "latvian": "lav",
+    "lithuanian": "lit", "icelandic": "ice", "persian": "per",
+    "farsi": "per", "catalan": "cat", "galician": "glg",
+    "basque": "baq", "welsh": "wel", "irish": "gle",
+    "albanian": "alb", "armenian": "arm", "georgian": "geo",
+    "macedonian": "mac", "maori": "mao", "burmese": "bur",
+    "tibetan": "tib",
 }
 
 
@@ -143,9 +170,20 @@ def format_seconds(seconds):
 
 
 def normalise_language_code(code):
-    """Map a 2-letter ISO 639-1 code to the 639-2 code ffmpeg uses."""
-    code = (code or "").strip().lower()
-    return LANGUAGE_ALIASES.get(code, code)
+    """Map a language name or ISO code to the 639-2 code ffmpeg uses.
+
+    Accepts ISO 639-1 (``en``), 639-2/B (``eng``), 639-2/T (``fra``),
+    region variants (``en-US``) and English names (``english``).
+    """
+    text = str(code or "").strip().lower().replace("_", "-")
+    if not text:
+        return ""
+    if text in LANGUAGE_NAMES:
+        return LANGUAGE_NAMES[text]
+    base = text.split("-", 1)[0]
+    if base in LANGUAGE_NAMES:
+        return LANGUAGE_NAMES[base]
+    return LANGUAGE_ALIASES.get(base, base)
 
 
 def choose_subtitle_tracks(indices, languages, requested, audio_languages):
@@ -527,6 +565,7 @@ def probe_media_file(file_path):
                 "comment": bool(disp.get("comment", 0)),
                 "forced": bool(disp.get("forced", 0)),
                 "hearing_impaired": bool(disp.get("hearing_impaired", 0)),
+                "disposition": dict(disp),
             })
 
     # Identify primary video stream: skip attached pictures and cover art (mjpeg/png with 1 frame or duration 0)
@@ -659,7 +698,217 @@ def format_audio_desc(a):
     return desc
 
 
-def prompt_user_select_audio(audio_streams, filename):
+AUDIO_DISPOSITION_FLAGS = (
+    "default", "dub", "original", "comment", "lyrics", "karaoke",
+    "forced", "hearing_impaired", "visual_impaired", "clean_effects",
+    "attached_pic", "captions", "descriptions", "metadata", "dependent",
+    "still_image",
+)
+
+
+def parse_audio_track_spec(value):
+    """Return ('index', int) or ('language', str) for --audio-track."""
+    if isinstance(value, int):
+        return ("index", value)
+    text = str(value).strip()
+    if re.fullmatch(r"\d+", text):
+        return ("index", int(text))
+    return ("language", text)
+
+
+def language_match_tokens(language):
+    """Return spellings of a language that may appear in a track title."""
+    raw = str(language or "").strip().lower()
+    canonical = normalise_language_code(raw)
+    tokens = {canonical}
+    if len(raw) >= 3:
+        tokens.add(raw)
+    if canonical:
+        for name, code in LANGUAGE_NAMES.items():
+            if code == canonical:
+                tokens.add(name)
+    return {token for token in tokens if token}
+
+
+def is_english_audio(audio):
+    return normalise_language_code(audio.get("language")) == "eng"
+
+
+def audio_language_matches(audio, language):
+    wanted = normalise_language_code(language)
+    if not wanted:
+        return False
+    track_language = normalise_language_code(audio.get("language"))
+    if track_language == wanted:
+        return True
+    if track_language in {"", "und", "unknown"}:
+        title = str(audio.get("title") or "").lower()
+        if not title:
+            return False
+        for token in language_match_tokens(language):
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", title
+            ):
+                return True
+    return False
+
+
+def audio_tracks_for_language(audio_streams, language):
+    if not normalise_language_code(language):
+        return []
+    return [
+        audio for audio in audio_streams
+        if audio_language_matches(audio, language)
+    ]
+
+
+def primary_english_track(english_tracks):
+    return min(
+        english_tracks,
+        key=lambda audio: (
+            1 if audio.get("comment") else 0,
+            0 if audio.get("default") else 1,
+            int(audio.get("audio_index") or 0),
+        ),
+    )
+
+
+def order_audio_tracks(audio_streams):
+    """Return audio tracks with English first, preserving relative order."""
+    tracks = list(audio_streams)
+    english = [audio for audio in tracks if is_english_audio(audio)]
+    if not english:
+        return tracks
+    primary = primary_english_track(english)
+    ordered = [primary]
+    ordered.extend(
+        audio for audio in tracks
+        if audio is not primary and is_english_audio(audio)
+    )
+    ordered.extend(audio for audio in tracks if not is_english_audio(audio))
+    return ordered
+
+
+def english_audio_tracks(audio_streams):
+    return order_audio_tracks(
+        [audio for audio in audio_streams if is_english_audio(audio)]
+    )
+
+
+def format_audio_disposition(audio, make_default=False, clear_default=False):
+    """Return an ffmpeg disposition string for one audio track."""
+    raw = audio.get("disposition")
+    if isinstance(raw, dict):
+        flags = [name for name in AUDIO_DISPOSITION_FLAGS if raw.get(name)]
+    else:
+        flags = [
+            name for name in ("comment", "forced", "hearing_impaired")
+            if audio.get(name)
+        ]
+        if audio.get("default"):
+            flags.append("default")
+    if clear_default:
+        flags = [name for name in flags if name != "default"]
+    if make_default and "default" not in flags:
+        flags.append("default")
+    return "+".join(flags) if flags else "0"
+
+
+def audio_map_args(audio_tracks, input_prefix="0"):
+    """Return -map arguments for audio tracks in output order."""
+    if audio_tracks:
+        args = []
+        for track in audio_tracks:
+            args.extend(["-map", f"{input_prefix}:{track['stream_index']}"])
+        return args
+    return ["-map", f"{input_prefix}:a?"]
+
+
+def audio_disposition_args(
+    audio_tracks, selected_audio=None, force_default_first=False
+):
+    """Return output disposition args that make the right audio default."""
+    if selected_audio is not None and selected_audio != "all":
+        return ["-disposition:a:0", "default"]
+    if not audio_tracks or not force_default_first:
+        return []
+    args = []
+    for index, track in enumerate(audio_tracks):
+        value = format_audio_disposition(
+            track,
+            make_default=(index == 0),
+            clear_default=(index > 0),
+        )
+        args.extend([f"-disposition:a:{index}", value])
+    return args
+
+
+def select_audio_by_language(
+    audio_streams, language, filename, dry_run=False, interactive=None
+):
+    """Pick an audio track matching a language.
+
+    With several matches the user is prompted to choose.  In dry runs or
+    when there is no terminal, the default/first matching track is used.
+    """
+    matches = audio_tracks_for_language(audio_streams, language)
+    if not matches:
+        return None
+    if len(matches) == 1:
+        chosen = matches[0]
+        print(
+            f"  Specified audio language '{language}': "
+            f"{format_audio_desc(chosen)}"
+        )
+        return chosen
+
+    default_track = next(
+        (audio for audio in matches if audio.get("default")), matches[0]
+    )
+    if dry_run:
+        print(
+            f"  [DRY RUN] {len(matches)} audio tracks match language "
+            f"'{language}':"
+        )
+        for audio in matches:
+            print(
+                f"    [{audio['audio_index']}] "
+                f"{format_audio_desc(audio)}"
+            )
+        print(
+            "  [DRY RUN] Would prompt to select one; defaulting to "
+            f"[{default_track['audio_index']}]: "
+            f"{format_audio_desc(default_track)}"
+        )
+        return default_track
+
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    if not interactive:
+        print(
+            f"  Multiple audio tracks match language '{language}'; no terminal "
+            f"to choose. Using [{default_track['audio_index']}]: "
+            f"{format_audio_desc(default_track)}"
+        )
+        return default_track
+
+    chosen = prompt_user_select_audio(
+        matches,
+        filename,
+        allow_all=False,
+        heading=(
+            f"Found {len(matches)} audio tracks matching language "
+            f"'{language}' in '{filename}':"
+        ),
+    )
+    if chosen == "all":
+        return default_track
+    return chosen
+
+
+def prompt_user_select_audio(
+    audio_streams, filename, allow_all=True, heading=None
+):
     """
     Interactively lists audio tracks and prompts the user to select one.
     Returns:
@@ -680,14 +929,18 @@ def prompt_user_select_audio(audio_streams, filename):
             default_idx = i
             break
 
-    print(f"\n  Found {len(audio_streams)} audio tracks in '{filename}':")
+    if heading:
+        print(f"\n  {heading}")
+    else:
+        print(f"\n  Found {len(audio_streams)} audio tracks in '{filename}':")
     for i, a in enumerate(audio_streams):
         marker = " *" if i == default_idx else "  "
         print(f"   {marker}[{i}] {format_audio_desc(a)}")
 
+    all_text = ", 'a' for all" if allow_all else ""
     while True:
         try:
-            prompt = f"  Select audio track to keep [0-{len(audio_streams)-1}], 'a' for all [default: {default_idx}]: "
+            prompt = f"  Select audio track to keep [0-{len(audio_streams)-1}]{all_text} [default: {default_idx}]: "
             user_input = input(prompt).strip().lower()
         except (EOFError, KeyboardInterrupt):
             print(f"\n  Selection cancelled or EOF. Using default track [{default_idx}].")
@@ -697,7 +950,7 @@ def prompt_user_select_audio(audio_streams, filename):
             print(f"  Using default track [{default_idx}].")
             return audio_streams[default_idx]
 
-        if user_input in ("a", "all"):
+        if allow_all and user_input in ("a", "all"):
             print("  Keeping all audio tracks.")
             return "all"
 
@@ -707,9 +960,15 @@ def prompt_user_select_audio(audio_streams, filename):
                 print(f"  Selected track [{choice}]: {format_audio_desc(audio_streams[choice])}")
                 return audio_streams[choice]
             else:
-                print(f"  Please enter a number between 0 and {len(audio_streams)-1}, or 'a'.")
+                if allow_all:
+                    print(f"  Please enter a number between 0 and {len(audio_streams)-1}, or 'a'.")
+                else:
+                    print(f"  Please enter a number between 0 and {len(audio_streams)-1}.")
         except ValueError:
-            print(f"  Invalid choice '{user_input}'. Please enter a track number or 'a'.")
+            if allow_all:
+                print(f"  Invalid choice '{user_input}'. Please enter a track number or 'a'.")
+            else:
+                print(f"  Invalid choice '{user_input}'. Please enter a track number.")
 
 
 def format_timestamp(seconds):
@@ -1123,6 +1382,8 @@ def remux_hdr10plus(
     dv_crop=False,
     drop_hdr10plus=True,
     chapters_file=None,
+    audio_tracks=None,
+    force_audio_default=False,
 ):
     """Stream HEVC through dovi_tool and mux straight into the final MP4.
 
@@ -1219,7 +1480,10 @@ def remux_hdr10plus(
     # Video always comes from the cleaned pipe.
     mux_cmd += ["-map", "0:v:0"]
 
-    if selected_audio is not None and selected_audio != "all":
+    if audio_tracks:
+        for track in audio_tracks:
+            mux_cmd += ["-map", f"{base_input}:{track['stream_index']}"]
+    elif selected_audio is not None and selected_audio != "all":
         mux_cmd += ["-map", f"{base_input}:{selected_audio['stream_index']}"]
     else:
         mux_cmd += ["-map", f"{base_input}:a?"]
@@ -1242,8 +1506,9 @@ def remux_hdr10plus(
     mux_cmd += ["-c", "copy"]
     if include_subs and (active_text_subs or external_subs or not probe_ok):
         mux_cmd += ["-c:s", "mov_text"]
-    if selected_audio is not None and selected_audio != "all":
-        mux_cmd += ["-disposition:a:0", "default"]
+    mux_cmd += audio_disposition_args(
+        audio_tracks, selected_audio, force_audio_default
+    )
     mux_cmd += ["-tag:v", "hvc1", "-video_track_timescale", str(timescale)]
 
     if include_subs and external_subs:
@@ -1454,6 +1719,7 @@ def process_single_file(
     delete_source=False,
     select_audio=False,
     audio_track=None,
+    english_audio_only=False,
     keep_chapters=False,
     remove_hdr10plus=False,
     dv_at_cuts=False,
@@ -1545,12 +1811,42 @@ def process_single_file(
     # Audio stream selection
     selected_audio = None
     if audio_track is not None:
-        matching = [a for a in audio_streams if a["audio_index"] == audio_track]
-        if matching:
-            selected_audio = matching[0]
-            print(f"  Specified audio track [{audio_track}]: {format_audio_desc(selected_audio)}")
+        kind, value = parse_audio_track_spec(audio_track)
+        if kind == "index":
+            matching = [
+                a for a in audio_streams if a["audio_index"] == value
+            ]
+            if matching:
+                selected_audio = matching[0]
+                print(
+                    f"  Specified audio track [{value}]: "
+                    f"{format_audio_desc(selected_audio)}"
+                )
+            else:
+                available = (
+                    f"0-{len(audio_streams)-1}" if audio_streams else "none"
+                )
+                print(
+                    f"  Warning: Specified audio track #{value} not found "
+                    f"(available: {available}). Using all audio tracks."
+                )
         else:
-            print(f"  Warning: Specified audio track #{audio_track} not found (available: 0-{len(audio_streams)-1}). Using all audio tracks.")
+            selected_audio = select_audio_by_language(
+                audio_streams,
+                value,
+                file_path.name,
+                dry_run=dry_run,
+            )
+            if selected_audio is None:
+                available_languages = sorted({
+                    normalise_language_code(a.get("language")) or "und"
+                    for a in audio_streams
+                })
+                print(
+                    f"  Warning: No audio track matches language '{value}' "
+                    f"(available: {', '.join(available_languages) or 'none'}). "
+                    "Using all audio tracks."
+                )
     elif select_audio:
         if dry_run:
             print(f"  [DRY RUN] Found {len(audio_streams)} audio track(s):")
@@ -1563,6 +1859,45 @@ def process_single_file(
         else:
             selected_audio = prompt_user_select_audio(audio_streams, file_path.name)
 
+    # Build the final audio track list in output order.  Even when every
+    # track is kept, English comes first and becomes the default track.
+    audio_tracks = None
+    english_only_applied = False
+    force_audio_default = False
+    if selected_audio is not None and selected_audio != "all":
+        audio_tracks = [selected_audio]
+    elif audio_streams:
+        if english_audio_only:
+            english_tracks = english_audio_tracks(audio_streams)
+            if english_tracks:
+                audio_tracks = english_tracks
+                english_only_applied = True
+            else:
+                print(
+                    "  Warning: --english-audio-only requested but no "
+                    "English audio track was found; keeping all audio tracks."
+                )
+                audio_tracks = order_audio_tracks(audio_streams)
+        else:
+            audio_tracks = order_audio_tracks(audio_streams)
+        if any(is_english_audio(a) for a in audio_tracks):
+            force_audio_default = True
+        original_order = [a["stream_index"] for a in audio_streams]
+        new_order = [a["stream_index"] for a in audio_tracks]
+        if english_only_applied and len(audio_tracks) < len(audio_streams):
+            removed = len(audio_streams) - len(audio_tracks)
+            print(
+                f"  Audio: keeping only {len(audio_tracks)} English track(s); "
+                f"removing {removed} other audio track(s)."
+            )
+        elif new_order != original_order:
+            order_text = " > ".join(
+                f"#{a['stream_index']} "
+                f"{normalise_language_code(a.get('language')) or 'und'}"
+                for a in audio_tracks
+            )
+            print(f"  Audio: English first ({order_text}).")
+
     # Subtitle discovery
     external_subs = find_external_subtitles(file_path) if include_subs else []
     active_text_subs = text_sub_indices if include_subs else []
@@ -1571,8 +1906,9 @@ def process_single_file(
         if selected_audio is not None and selected_audio != "all":
             audio_languages = [selected_audio.get("language")]
         else:
+            reference_audio = audio_tracks if audio_tracks else audio_streams
             audio_languages = [
-                a.get("language") for a in audio_streams if a.get("language")
+                a.get("language") for a in reference_audio if a.get("language")
             ]
         kept, reason = choose_subtitle_tracks(
             text_sub_indices, text_sub_langs, subs_langs, audio_languages
@@ -1825,8 +2161,27 @@ def process_single_file(
 
         if selected_audio is not None and selected_audio != "all":
             print(f"  [DRY RUN] Audio: Keeping single track [{selected_audio['audio_index']}] {format_audio_desc(selected_audio)}")
-        elif selected_audio == "all":
-            print("  [DRY RUN] Audio: Keeping all audio tracks")
+        elif audio_tracks:
+            if english_only_applied:
+                print(
+                    f"  [DRY RUN] Audio: Keeping only "
+                    f"{len(audio_tracks)} English track(s):"
+                )
+            elif force_audio_default:
+                print(
+                    f"  [DRY RUN] Audio: Keeping {len(audio_tracks)} track(s), "
+                    "English first:"
+                )
+            else:
+                print(
+                    f"  [DRY RUN] Audio: Keeping all "
+                    f"{len(audio_tracks)} audio track(s):"
+                )
+            for audio in audio_tracks:
+                print(
+                    f"    [{audio['audio_index']}] "
+                    f"{format_audio_desc(audio)}"
+                )
         else:
             print(f"  [DRY RUN] Audio: Mapping all audio tracks (-map 0:a?) ({len(audio_streams)} track(s) found)")
 
@@ -1972,6 +2327,8 @@ def process_single_file(
                 dv_crop=dv_crop,
                 drop_hdr10plus=remove_hdr10plus or dv_at_cuts,
                 chapters_file=chapters_file,
+                audio_tracks=audio_tracks,
+                force_audio_default=force_audio_default,
             )
         except (FileNotFoundError, OSError) as exc:
             print(f"  Error during HDR10+ remux: {exc}")
@@ -2006,11 +2363,8 @@ def process_single_file(
     else:
         ffmpeg_cmd.extend(["-map", "0:v:0"])
 
-    # Map audio
-    if selected_audio is not None and selected_audio != "all":
-        ffmpeg_cmd.extend(["-map", f"0:{selected_audio['stream_index']}"])
-    else:
-        ffmpeg_cmd.extend(["-map", "0:a?"])
+    # Map audio in output order (English first when present)
+    ffmpeg_cmd.extend(audio_map_args(audio_tracks, "0"))
 
     # Map subtitles
     if include_subs:
@@ -2045,9 +2399,13 @@ def process_single_file(
     if is_hevc:
         ffmpeg_cmd.extend(["-tag:v", "hvc1"])
 
-    # If single audio track selected, ensure it is set as default
-    if selected_audio is not None and selected_audio != "all":
-        ffmpeg_cmd.extend(["-disposition:a:0", "default"])
+    # Make the selected/English first track the default (and clear any old
+    # default flag from the other audio tracks).
+    ffmpeg_cmd.extend(
+        audio_disposition_args(
+            audio_tracks, selected_audio, force_audio_default
+        )
+    )
 
     # Subtitle codec: transcode text subtitles to mov_text for MP4 compatibility
     if include_subs and (total_subs > 0 or not probe_ok):
@@ -2198,9 +2556,26 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--audio-track",
-        type=int,
+        type=str,
         default=None,
-        help="Zero-based index of audio track to keep (non-interactive, e.g. --audio-track 0)",
+        help=(
+            "Audio track to keep, by zero-based index (e.g. 0) or by language "
+            "code/name (e.g. eng, en, english).  With several tracks in that "
+            "language you are prompted to choose; without a terminal the "
+            "default/first matching track is used"
+        ),
+    )
+    parser.add_argument(
+        "--english-audio-only",
+        "--only-english-audio",
+        "--remove-other-audio",
+        dest="english_audio_only",
+        action="store_true",
+        help=(
+            "Keep only English audio tracks and remove all other audio "
+            "languages.  When English audio is present it is already placed "
+            "first and marked default even without this option"
+        ),
     )
     parser.add_argument(
         "--keep-chapters",
@@ -2343,6 +2718,7 @@ if __name__ == "__main__":
             delete_source=args.delete_source,
             select_audio=args.select_audio,
             audio_track=args.audio_track,
+            english_audio_only=args.english_audio_only,
             keep_chapters=args.keep_chapters,
             remove_hdr10plus=args.remove_hdr10plus,
             dv_at_cuts=args.dv_at_cuts,

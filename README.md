@@ -71,7 +71,8 @@ Useful options:
 | `--all-subs` | Embed every subtitle language. A release with more than 8 tracks keeps only the audio language unless this is set. |
 | `--flat` | Do not create subdirectories for films. |
 | `-a`, `--select-audio` | Prompt for which audio track to keep. Tracks carrying Dolby Atmos are marked `[Atmos]`. |
-| `--audio-track N` | Non-interactive audio track selection. |
+| `--audio-track VALUE` | Keep one audio track, chosen by zero-based index (e.g. `2`) or language code/name (e.g. `eng`, `en`, `english`). If several tracks match the language you are prompted to choose; without a terminal the default/first match is used. |
+| `--english-audio-only` | Keep only English audio tracks and remove all other audio languages. English audio is already placed first and marked default by default. |
 | `--keep-chapters` | Keep chapter markers instead of stripping them (the default outside chapter detection). |
 | `--detect-chapters` | Detect and write chapters during the remux: intro, recap, end credits and mid-credits scenes. Chapters already in the source are kept by default; see `--replace-chapters`. |
 | `--replace-chapters` | With `--detect-chapters`, replace chapters already present in the source instead of keeping them. |
@@ -79,6 +80,11 @@ Useful options:
 | `--dv-at-cuts` | Rebuild Dolby Vision metadata so it only changes at real shot cuts (fixes brightness pumping; implies Dolby Vision processing). |
 | `--dv-crop` | Reset Dolby Vision Level 5 active-area offsets to zero for releases cropped from a letterboxed master (fixes DV zoom/crop on LG C9). |
 | `--skip-space-check` | Bypass the free-space estimate. |
+
+When a file has an English audio track it is moved before any other audio
+languages and marked as the default track, even if every track is kept. Use
+`--english-audio-only` to also discard the non-English audio tracks. An alias
+for that option is `--remove-other-audio`.
 
 ### Remove HDR10+ from a single file
 
@@ -245,12 +251,13 @@ The show is matched by the normalised series name (apostrophes and punctuation
 are ignored, so `The.Handmaids.Tale` matches `The Handmaid's Tale`).
 
 Only safe options are learned: `--no-subs`, `--all-subs`, `--subs-langs`,
-`--audio-track`, `--keep-chapters`, `--detect-chapters`,
-`--replace-chapters`, `--remove-hdr10plus`, `--dv-at-cuts`, `--dv-crop`,
-`--flat`, and `-r`. Interactive, destructive and preview flags (`-a`, `-d`,
-`-n`, `--skip-space-check`) are never learned: an unattended run must not
-prompt, delete a source, or skip its own checks. If a show has no history, it
-uses plain `mp4ify.py` defaults.
+`--audio-track` (index or language name), `--english-audio-only`,
+`--keep-chapters`, `--detect-chapters`, `--replace-chapters`,
+`--remove-hdr10plus`, `--dv-at-cuts`, `--dv-crop`, `--flat`, and `-r`.
+Interactive, destructive and preview flags (`-a`, `-d`, `-n`,
+`--skip-space-check`) are never learned: an unattended run must not prompt,
+delete a source, or skip its own checks. If a show has no history, it uses
+plain `mp4ify.py` defaults.
 
 History entries with relative `-i` paths do not say which directory the shell
 was in. The watcher resolves them against the media roots seen in other
@@ -265,7 +272,10 @@ best.
   cannot be located. The watcher logs this and leaves the episode pending
   rather than guessing.
 - `-a` is ignored because it needs a terminal. The output keeps all audio
-  tracks, or the learned `--audio-track` if one was used.
+  tracks (with English first when present), removes non-English tracks when
+  the learned `--english-audio-only` is used, or keeps the learned
+  `--audio-track`. If a learned `--audio-track` language matches several
+  tracks and there is no terminal, the default/first matching track is used.
 
 ## Remote control (LG TV + Onkyo NR646)
 

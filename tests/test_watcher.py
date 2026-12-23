@@ -321,6 +321,19 @@ class TestHistoryParsing(unittest.TestCase):
             parsed["args"], ["--subs-langs", "eng,en", "--audio-track", "2"]
         )
 
+    def test_learns_audio_language_and_english_only(self) -> None:
+        line = (
+            "mp4ify.py --audio-track english --english-audio-only "
+            "-b /library -i /src/Show.S01E01.mkv"
+        )
+        parsed = self.module.parse_command_tokens(
+            self.module.command_tokens(line)
+        )
+        self.assertEqual(
+            parsed["args"],
+            ["--audio-track", "english", "--english-audio-only"],
+        )
+
     def test_stops_at_shell_metacharacters(self) -> None:
         line = "mp4ify.py --no-subs -b /library -i /src/a.mkv && echo done"
         parsed = self.module.parse_command_tokens(

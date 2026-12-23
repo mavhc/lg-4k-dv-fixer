@@ -91,6 +91,9 @@ LEARNED_BOOLEAN_FLAGS = {
     "--dv-at-cuts",
     "--dv-crop",
     "--flat",
+    "--english-audio-only",
+    "--only-english-audio",
+    "--remove-other-audio",
 }
 LEARNED_VALUE_FLAGS = {
     "--subs-langs",
