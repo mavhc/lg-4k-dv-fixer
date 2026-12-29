@@ -24,7 +24,7 @@ video files, and low memory/disk use.
 
 | File | Purpose |
 | --- | --- |
-| `mp4ify.py` | Batch-organises TV episodes and films into MP4 files for a media library. Tags HEVC as `hvc1`, converts text subtitles to `mov_text`, strips chapters by default, repairs an empty HEVC `hvcC` box, and optionally removes HDR10+ while keeping Dolby Vision. |
+| `mp4ify.py` | Batch-organises TV episodes and films into MP4 files for a media library. Tags HEVC as `hvc1`, converts text subtitles to `mov_text`, keeps source chapters by default (with `--remove-chapters` to strip them), repairs an empty HEVC `hvcC` box, and optionally removes HDR10+ while keeping Dolby Vision. |
 | `remove-hdr10plus.py` | Standalone streaming HDR10+ stripper for Dolby Vision HEVC sources. Pipes `ffmpeg -> dovi_tool -> ffmpeg`, restores the Dolby Vision configuration record (`dvvC`/`dvcC`), and repairs B-frame presentation timing. |
 | `chapters.py` | Opt-in chapter detection helper used by `mp4ify.py --detect-chapters`: cross-episode audio-fingerprint intro matching, subtitle-phrase recap, and black-frame end credits / mid-credits scenes. |
 | `check_mp4.py` | Integrity checker: container structure, HDR/DV metadata, decode errors, frozen frames, PTS discontinuities, and audio decode. |
@@ -73,7 +73,8 @@ Useful options:
 | `-a`, `--select-audio` | Prompt for which audio track to keep. Tracks carrying Dolby Atmos are marked `[Atmos]`. |
 | `--audio-track VALUE` | Keep one audio track, chosen by zero-based index (e.g. `2`) or language code/name (e.g. `eng`, `en`, `english`). If several tracks match the language you are prompted to choose; without a terminal the default/first match is used. |
 | `--english-audio-only` | Keep only English audio tracks and remove all other audio languages. English audio is already placed first and marked default by default. |
-| `--keep-chapters` | Keep chapter markers instead of stripping them (the default outside chapter detection). |
+| `--keep-chapters` | Keep chapter markers (the default; kept for backwards compatibility). |
+| `--remove-chapters` | Strip chapter markers from the output MP4. Source chapters are kept by default. |
 | `--detect-chapters` | Detect and write chapters during the remux: intro, recap, end credits and mid-credits scenes. Chapters already in the source are kept by default; see `--replace-chapters`. |
 | `--replace-chapters` | With `--detect-chapters`, replace chapters already present in the source instead of keeping them. |
 | `--remove-hdr10plus` | Strip HDR10+ from Dolby Vision HEVC while keeping Dolby Vision. |
@@ -252,8 +253,9 @@ are ignored, so `The.Handmaids.Tale` matches `The Handmaid's Tale`).
 
 Only safe options are learned: `--no-subs`, `--all-subs`, `--subs-langs`,
 `--audio-track` (index or language name), `--english-audio-only`,
-`--keep-chapters`, `--detect-chapters`, `--replace-chapters`,
-`--remove-hdr10plus`, `--dv-at-cuts`, `--dv-crop`, `--flat`, and `-r`.
+`--keep-chapters`, `--remove-chapters`, `--detect-chapters`,
+`--replace-chapters`, `--remove-hdr10plus`, `--dv-at-cuts`, `--dv-crop`,
+`--flat`, and `-r`.
 Interactive, destructive and preview flags (`-a`, `-d`, `-n`,
 `--skip-space-check`) are never learned: an unattended run must not prompt,
 delete a source, or skip its own checks. If a show has no history, it uses
@@ -508,7 +510,11 @@ tracks. They are exempt from the truncation check, and the output carries the
 forced subtitle disposition so Jellyfin selects them automatically when it is
 set to play forced subtitles.
 
-### Automatic chapters
+### Chapters
+
+Chapters already present in the source are kept by default. Pass
+`--remove-chapters` to strip them (this avoids a playback pause bug on some
+LG / webOS TVs, but may make Jellyfin's credits detection unavailable).
 
 `--detect-chapters` is opt-in. It runs before the remux, works out a set of
 markers, and writes them into the MP4 in the same pass (via a temporary
@@ -522,8 +528,9 @@ times and titles, then asks whether to keep them or replace them with detected
 ones; keeping is the default and no detection is run unless you choose replace.
 In non-interactive runs (scripts, pipes) the source chapters are kept
 automatically. Pass `--replace-chapters` to force replacement without a prompt
-(and `--keep-chapters` to force keeping). If replacement is requested but
-detection finds nothing, the source chapters are kept rather than dropped.
+(and `--keep-chapters` to force keeping). If `--remove-chapters` is passed,
+detection is skipped and no chapters are written. If replacement is requested
+but detection finds nothing, the source chapters are kept rather than dropped.
 
 Four kinds of marker can be found:
 

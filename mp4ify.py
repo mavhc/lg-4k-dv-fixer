@@ -1721,6 +1721,7 @@ def process_single_file(
     audio_track=None,
     english_audio_only=False,
     keep_chapters=False,
+    remove_chapters=False,
     remove_hdr10plus=False,
     dv_at_cuts=False,
     dv_crop=False,
@@ -2022,8 +2023,13 @@ def process_single_file(
     # Existing chapters are kept by default.
     chapters_list = []
     chapters_file = None
+    strip_chapters = remove_chapters and not keep_chapters
+    if strip_chapters:
+        # An explicit strip request wins over chapter detection/replacement.
+        detect_chapters = False
+        replace_chapters = False
     source_chapters = probe_chapters(file_path) if detect_chapters else []
-    preserve_source_chapters = keep_chapters
+    preserve_source_chapters = not strip_chapters
     if detect_chapters:
         interactive = sys.stdin.isatty() and not dry_run
         mode = plan_chapter_mode(
@@ -2580,7 +2586,19 @@ if __name__ == "__main__":
     parser.add_argument(
         "--keep-chapters",
         action="store_true",
-        help="Preserve chapter markers in the output MP4 (default: strip chapters to prevent LG TV / webOS playback pause bug)",
+        help=(
+            "Preserve chapter markers in the output MP4 (now the default; "
+            "kept for backwards compatibility)"
+        ),
+    )
+    parser.add_argument(
+        "--remove-chapters",
+        action="store_true",
+        help=(
+            "Strip chapter markers from the output MP4 "
+            "(-map_chapters -1, avoiding the smart TV / webOS playback pause "
+            "bug).  Source chapters are kept by default"
+        ),
     )
     parser.add_argument(
         "--detect-chapters",
@@ -2720,6 +2738,7 @@ if __name__ == "__main__":
             audio_track=args.audio_track,
             english_audio_only=args.english_audio_only,
             keep_chapters=args.keep_chapters,
+            remove_chapters=args.remove_chapters,
             remove_hdr10plus=args.remove_hdr10plus,
             dv_at_cuts=args.dv_at_cuts,
             dv_crop=args.dv_crop,

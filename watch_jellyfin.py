@@ -84,6 +84,7 @@ LEARNED_BOOLEAN_FLAGS = {
     "--no-subs",
     "--all-subs",
     "--keep-chapters",
+    "--remove-chapters",
     "--detect-chapters",
     "--replace-chapters",
     "--remove-hdr10plus",
